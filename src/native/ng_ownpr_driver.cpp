@@ -1647,6 +1647,7 @@ struct BridgeApi {
     ) = nullptr;
     int32_t  (*verify_last_parents_preserved)() = nullptr;
     int32_t  (*query_routed_delays)(const int32_t*, int32_t, float*) = nullptr;
+    void     (*set_hclk_slots)(const int32_t*, const uint8_t*, int32_t) = nullptr;
 
     void load(const std::string& dll_path) {
         std::wstring wp = utf8_to_wide(dll_path);
@@ -1673,6 +1674,7 @@ struct BridgeApi {
         install_last_routes = reinterpret_cast<decltype(install_last_routes)>(sym("bridge_install_last_routes"));
         verify_last_parents_preserved = reinterpret_cast<decltype(verify_last_parents_preserved)>(sym("bridge_verify_last_parents_preserved"));
         query_routed_delays = reinterpret_cast<decltype(query_routed_delays)>(sym("bridge_query_routed_delays"));
+        set_hclk_slots = reinterpret_cast<decltype(set_hclk_slots)>(GetProcAddress(mod, "bridge_set_hclk_slots"));
     }
 };
 
@@ -2643,6 +2645,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         auto fn_setphy    = reinterpret_cast<void (*)(uint64_t, uint64_t)>(gw_req("?setPhyInst@Instance@NETLIST@@QEAAXPEAVinstance@2@@Z"));
         auto fn_setlogic  = reinterpret_cast<void (*)(uint64_t, uint64_t)>(gw_req("?setLogicInst@instance@NETLIST@@QEAAXPEAVInstance@2@@Z"));
         auto fn_addgrid   = reinterpret_cast<void (*)(uint64_t, uint64_t)>(gw_req("?addInstToGrid@grid@NETLIST@@QEAAXPEAVInstance@2@@Z"));
+        auto fn_addinslist = reinterpret_cast<void (*)(uint64_t, uint64_t)>(gw_opt("?addInsToList@grid@NETLIST@@QEAAXPEAVinstance@2@@Z"));
         auto fn_setnd_pin = reinterpret_cast<void (*)(uint64_t, uint64_t)>(gw_req("?setNode@Pin@NETLIST@@QEAAXPEAVnode@2@@Z"));
 
         auto fn_setphy_io     = reinterpret_cast<void (*)(uint64_t, uint64_t)>(gw_req("?setPhyIobuf@Iobuf@NETLIST@@QEAAXPEAViobuf@2@@Z"));
@@ -2658,6 +2661,19 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         auto fn_set_bank_arr  = reinterpret_cast<void (*)(uint64_t, int16_t, int)>(gw_req("?setBankVccioToArr@chip@NETLIST@@QEAAXFW4PIO_VALUE@2@@Z"));
         auto fn_get_pull_str  = reinterpret_cast<int (*)(uint64_t, int16_t)>(gw_opt("?getPullStrength@chip@NETLIST@@QEAA?AW4PIO_VALUE@2@F@Z"));
         auto fn_set_pull_str  = reinterpret_cast<void (*)(uint64_t, int16_t, int)>(gw_opt("?setPullStrength@chip@NETLIST@@QEAAXFW4PIO_VALUE@2@@Z"));
+        auto fn_get_vref_val  = reinterpret_cast<int (*)(uint64_t, int16_t)>(gw_opt("?getVrefValue@chip@NETLIST@@QEAA?AW4PIO_VALUE@2@F@Z"));
+        auto fn_pr_io_vccio   = reinterpret_cast<void (*)(uint64_t, uint64_t, uint64_t)>(base + 0xD2D0E0ULL);
+        auto fn_pr_io_vccioset = reinterpret_cast<void (*)(uint64_t, uint64_t, uint64_t)>(base + 0xD2D6D0ULL);
+        auto fn_pr_io_tlvds   = reinterpret_cast<void (*)(uint64_t, uint64_t, uint64_t)>(base + 0xD2CE50ULL);
+        auto fn_pr_io_pull    = reinterpret_cast<void (*)(uint64_t, uint64_t, uint64_t)>(base + 0xD2D020ULL);
+        auto fn_pr_io_vref    = reinterpret_cast<void (*)(uint64_t, uint64_t, uint64_t)>(base + 0xD2E480ULL);
+        auto fn_pr_io_vrefset = reinterpret_cast<void (*)(uint64_t, uint64_t, uint64_t)>(base + 0xD2E500ULL);
+        auto fn_pr_post_io_def    = reinterpret_cast<void (*)(uint64_t)>(base + 0xEC0090ULL);
+        auto fn_pr_post_io_d5e0   = reinterpret_cast<void (*)(uint64_t)>(base + 0xD2D5E0ULL);
+        auto fn_pr_post_io_cb60   = reinterpret_cast<void (*)(uint64_t)>(base + 0xD2CB60ULL);
+        auto fn_pr_post_io_pull   = reinterpret_cast<void (*)(uint64_t)>(base + 0xD2C860ULL);
+        auto fn_pr_post_io_e8b0   = reinterpret_cast<void (*)(uint64_t)>(base + 0xD2E8B0ULL);
+        auto fn_pr_post_io_drv    = reinterpret_cast<void (*)(uint64_t)>(base + 0xD2F590ULL);
 
         struct IobBlkRec { int r = 0, c = 0, sl = 0; uint64_t blk = 0; };
         std::unordered_map<uint64_t, IobBlkRec> iob_blk_map;
@@ -2672,6 +2688,14 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             fn_setphy_io(io_o, phy_io);
             fn_set_iolog_io(phy_io, io_o);
             fn_add_placed_io(blk, phy_io);
+            // Mirror gowin.dll PrPlace bank-level IOB side effects (VCCIO, TLVDS drive, pull strength, VREF)
+            // required by Bank FuseGen for SSTL15/DDR3 internal VREF and bank bias fuses.
+            fn_pr_io_vccio(phy_io, io_o, mem);
+            fn_pr_io_vccioset(phy_io, io_o, mem);
+            fn_pr_io_tlvds(phy_io, io_o, mem);
+            fn_pr_io_pull(phy_io, io_o, mem);
+            fn_pr_io_vref(phy_io, io_o, mem);
+            fn_pr_io_vrefset(phy_io, io_o, mem);
             fn_set_used_blk(blk, true);
             if (!ia.pad_n.empty() && pad_to_rc.count(ia.pad_n)) {
                 auto pln = pad_to_rc[ia.pad_n];
@@ -2691,12 +2715,22 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         for (auto [bk, vccio] : bank_vccios) {
             fn_set_bank_v(chip, bk, vccio);
             fn_set_bank_arr(chip, bk, vccio);
+        }
+        // Mirror gowin.dll globalPlacement post-IO-placement finalization (0xDE247A..0xDE24A7):
+        // sets default unset PIO attrs, bank pull strength (MEDIUM=186), and GW5A/GW5AST physical
+        // drive-level codes (PIO_ATTR 15 / Iobuf+0x274) for SSTL15/SSTL15D/etc. before FuseGen.
+        fn_pr_post_io_def(mem);
+        fn_pr_post_io_d5e0(mem);
+        fn_pr_post_io_cb60(mem);
+        fn_pr_post_io_pull(mem);
+        fn_pr_post_io_e8b0(mem);
+        fn_pr_post_io_drv(mem);
+        for (auto [bk, vccio] : bank_vccios) {
             if (fn_set_pull_str && (!fn_get_pull_str || fn_get_pull_str(chip, bk) == 0)) {
-                // Default GW5AST-138 bank pull strength is MEDIUM (PIO_VALUE=186), required by
-                // FuseGen to emit T37 IO-bank VCCIO/pull-strength fuses on active banks.
                 fn_set_pull_str(chip, bk, 186);
             }
         }
+        (void)fn_get_vref_val;
         // Populate default 3.3V (PIO_VALUE=93) bank VCCIO set entries for unused banks (0..20)
         // matching Official gowin.dll PlaceRoute so FuseGen emits all T37 bank VCCIO fuses.
         for (int16_t bk = 0; bk <= 20; ++bk) {
@@ -2709,19 +2743,54 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         auto fn_rst_p2n_iol  = reinterpret_cast<void (*)(uint64_t)>(gw_req("?resetPin2Node@Iologic@NETLIST@@UEAAXXZ"));
         auto fn_sp2n_iol     = reinterpret_cast<void (*)(uint64_t)>(gw_req("?setPin2Node@Iologic@NETLIST@@UEAAXXZ"));
         auto fn_get_out_io   = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getOutNode@iobuf@NETLIST@@QEAAPEAVnode@2@XZ"));
-        auto fn_get_iol_164  = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getIologic@ioblk@NETLIST@@QEAAPEAViologic@2@XZ"));
-        auto fn_get_iol_165  = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getIem@ioblk@NETLIST@@QEAAPEAViologic@2@XZ"));
-        auto fn_get_iol_iddr = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getIddrxn@ioblk@NETLIST@@QEAAPEAViologic@2@XZ"));
-        auto fn_get_iol_odd  = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getOddrxn@ioblk@NETLIST@@QEAAPEAViologic@2@XZ"));
+        auto fn_get_iol_164    = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getIologic@ioblk@NETLIST@@QEAAPEAViologic@2@XZ"));
+        auto fn_get_iol_idelay = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_opt("?getIDelay@ioblk5AT@NETLIST@@QEAAPEAViologic@2@XZ"));
+        uint64_t vtbl_ioblk5at = reinterpret_cast<uint64_t>(gw_opt("??_7ioblk5AT@NETLIST@@6B@"));
+        auto fn_get_iol_165    = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getIem@ioblk@NETLIST@@QEAAPEAViologic@2@XZ"));
+        auto fn_get_iol_iddr   = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getIddrxn@ioblk@NETLIST@@QEAAPEAViologic@2@XZ"));
+        auto fn_get_iol_odd    = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getOddrxn@ioblk@NETLIST@@QEAAPEAViologic@2@XZ"));
+
+        auto is_input_iodelay = [&](uint64_t iol_o, uint64_t io_o) -> bool {
+            for (const auto& ipr : inst_in_pins[iol_o]) {
+                if (ipr.lbl == "DI" && ipr.net && net_drv.count(ipr.net)) {
+                    if (net_drv[ipr.net].inst == io_o) return true;
+                }
+            }
+            for (const auto& opr : inst_out_pins[iol_o]) {
+                if (opr.lbl == "DO" && opr.net && net_sinks_inst.count(opr.net)) {
+                    for (const auto& snk : net_sinks_inst[opr.net]) {
+                        if (snk.inst == io_o) return false;
+                    }
+                    for (const auto& snk : net_sinks_inst[opr.net]) {
+                        if (inst_type[snk.inst] == 7 && iol_to_iob.count(snk.inst) && iol_to_iob[snk.inst] == io_o) {
+                            int ssb = inst_sub[snk.inst];
+                            if ((ssb >= 140 && ssb < 150) || ssb == 165) return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
 
         for (uint64_t iol_o : iol_objs) {
             uint64_t io_o = iol_to_iob[iol_o];
             const auto& bm = iob_blk_map[io_o];
             int sb = inst_sub[iol_o];
-            uint64_t phy_iol = (sb == 164) ? fn_get_iol_164(bm.blk)
-                             : (sb == 165) ? fn_get_iol_165(bm.blk)
-                             : (sb >= 140 && sb < 150) ? fn_get_iol_iddr(bm.blk)
-                             : fn_get_iol_odd(bm.blk);
+            uint64_t phy_iol = 0;
+            if (sb == 164) {
+                if (fn_get_iol_idelay && vtbl_ioblk5at && rd_ptr(bm.blk) == vtbl_ioblk5at && is_input_iodelay(iol_o, io_o)) {
+                    phy_iol = fn_get_iol_idelay(bm.blk);
+                }
+                if (!phy_iol) {
+                    phy_iol = fn_get_iol_164(bm.blk);
+                }
+            } else if (sb == 165) {
+                phy_iol = fn_get_iol_165(bm.blk);
+            } else if (sb >= 140 && sb < 150) {
+                phy_iol = fn_get_iol_iddr(bm.blk);
+            } else {
+                phy_iol = fn_get_iol_odd(bm.blk);
+            }
             fn_setphy(iol_o, phy_iol);
             fn_setlogic(phy_iol, iol_o);
             fn_setphy_iol(iol_o, phy_iol);
@@ -2878,6 +2947,12 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         auto fn_get_dll_loc = reinterpret_cast<uint64_t (*)(uint64_t, int16_t, int16_t)>(gw_req("?getDllByLoc@chip@NETLIST@@QEAAPEAVdll@2@FF@Z"));
         auto fn_setphy_dll  = reinterpret_cast<void (*)(uint64_t, uint64_t)>(gw_opt("?setPhyDll@Dll@NETLIST@@QEAAXPEAVdll@2@@Z"));
         auto fn_sp2n_dll    = reinterpret_cast<void (*)(uint64_t)>(gw_req("?setPin2Node@Dll@NETLIST@@UEAAXXZ"));
+        auto fn_set_dll_ini = reinterpret_cast<void (*)(uint64_t, void*, int32_t)>(gw_req("?setDllInitValue@Dll@NETLIST@@QEAAXV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@W4ALL_INIT_TYPE@2@@Z"));
+        auto set_dll_init_str = [&](uint64_t do_o, int32_t enum_id, const char* val) {
+            alignas(8) uint8_t sbuf[32]{};
+            gw_make_sso_str(sbuf, val);
+            fn_set_dll_ini(do_o, sbuf, enum_id);
+        };
         for (uint64_t do_o : dll_objs) {
             auto [rd, cd] = dll_assign[do_o];
             uint64_t phy_d = fn_get_dll_loc(chip, static_cast<int16_t>(rd), static_cast<int16_t>(cd));
@@ -2892,22 +2967,65 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             std::string usp = sp_s ? to_upper_ascii(*sp_s) : "";
             bool use_clkin5 = (usp.find("CLKIN_SEL=CLKIN5") != std::string::npos || usp.find("CLKIN_SEL = CLKIN5") != std::string::npos);
 
+            // Match GW5AST-138 Dll::setDllInitValue (0x186 = CLKIN_SEL, 0x18B = HCLKBANK) to the exact
+            // physical CLKIN RRG node so FuseGen (0x577B90) programs the hardware DDRDLL clock input mux.
             int32_t dll_clkin_id = -1;
+            const char* dll_clkin_sel_bits = nullptr;
+            const char* dll_hclk_bank = nullptr;
             if (rd == 110 && cd == 0 && (use_clkin5 || !sp_s)) {
-                dll_clkin_id = bridge.coord_to_id(-2, 0, 840);
-                if (dll_clkin_id < 0 && use_clkin5) dll_clkin_id = bridge.coord_to_id(110, -1, 458);
+                // Query Hclk_5AT[4] (HCLKBANK1, Bank 6) and Hclk_5AT[3] (HCLKBANK0, Bank 5) directly at slots 0x5C..0x5F
+                // so both RevB (GW5AST-138B) and RevC (GW5AST-138C) resolve the exact Bank6 HCLK0 -> DDRDLL CLKIN5 node.
+                static const char* kSlotBits[4] = {"10000", "01000", "00100", "00010"}; // 0x5C=CLKIN5..0x5F=CLKIN2
+                if (uint64_t h4 = fn_get_hclk5(chip, 4)) {
+                    uint64_t hn = rd_ptr(h4 + 0xB8ULL + 0x5CULL * 8ULL);
+                    if (hn) {
+                        int32_t id = bridge.coord_to_id(rd_i16_mem(hn), rd_i16_mem(hn + 2), rd_i16_mem(hn + 4));
+                        if (id >= 0) {
+                            dll_clkin_id = id;
+                            dll_hclk_bank = "HCLKBANK1";
+                            dll_clkin_sel_bits = kSlotBits[0];
+                        }
+                    }
+                }
+                if (dll_clkin_id < 0 && use_clkin5) {
+                    if (uint64_t h3 = fn_get_hclk5(chip, 3)) {
+                        uint64_t hn = rd_ptr(h3 + 0xB8ULL + 0x5CULL * 8ULL);
+                        if (hn) {
+                            int32_t id = bridge.coord_to_id(rd_i16_mem(hn), rd_i16_mem(hn + 2), rd_i16_mem(hn + 4));
+                            if (id >= 0) {
+                                dll_clkin_id = id;
+                                dll_hclk_bank = "HCLKBANK0";
+                                dll_clkin_sel_bits = kSlotBits[0];
+                            }
+                        }
+                    }
+                }
             }
             if (dll_clkin_id < 0) {
                 if (rd == 110 && cd == 0) dll_clkin_id = bridge.coord_to_id(109, 2, 124);
                 else if (rd == 0 && cd == 0) dll_clkin_id = bridge.coord_to_id(1, 2, 126);
                 else if (rd == 0 && cd == 183) dll_clkin_id = bridge.coord_to_id(1, 181, 125);
                 else if (rd == 110 && cd == 183) dll_clkin_id = bridge.coord_to_id(109, 181, 124);
+                if (dll_clkin_id >= 0) {
+                    dll_clkin_sel_bits = "00001"; // CLKIN1 (GCLK / fabric input)
+                    dll_hclk_bank = "HCLKBANK0";
+                }
             }
             if (dll_clkin_id >= 0) {
                 uint64_t dll_clkin_ptr = bridge.id_to_ptr(dll_clkin_id);
                 for (const auto& pr : inst_in_pins[do_o]) {
                     if (pr.lbl == "CLKIN") fn_setnd_pin(pr.pin, dll_clkin_ptr);
                 }
+                if (dll_clkin_sel_bits) set_dll_init_str(do_o, 0x186, dll_clkin_sel_bits);
+                if (dll_hclk_bank) set_dll_init_str(do_o, 0x18B, dll_hclk_bank);
+                std::fprintf(stdout, "[ownpr-dll] %s at (%d,%d) CLKIN=(%d,%d,%d) CLKIN_SEL=%s BANK=%s\n",
+                             inst_name[do_o].c_str(), rd, cd,
+                             static_cast<int>(rd_i16_mem(dll_clkin_ptr)),
+                             static_cast<int>(rd_i16_mem(dll_clkin_ptr + 2)),
+                             static_cast<int>(rd_i16_mem(dll_clkin_ptr + 4)),
+                             dll_clkin_sel_bits ? dll_clkin_sel_bits : "(unset)",
+                             dll_hclk_bank ? dll_hclk_bank : "(default)");
+                std::fflush(stdout);
             }
         }
 
@@ -3128,7 +3246,14 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             fn_setphy(dqs_o, dc.phy);
             fn_setlogic(dc.phy, dqs_o);
             if (fn_setphy_clksrc) fn_setphy_clksrc(dqs_o, dc.phy);
-            fn_addgrid(fn_getgrid(chip, static_cast<int16_t>(dc.r), static_cast<int16_t>(dc.c)), dqs_o);
+            uint64_t gd = fn_getgrid(chip, static_cast<int16_t>(dc.r), static_cast<int16_t>(dc.c));
+            if (gd) {
+                fn_addgrid(gd, dqs_o);
+                if (fn_addinslist) fn_addinslist(gd, dc.phy);
+                // Mirror gowin.dll detailedPlacement DQS grid enable marker (INS_TYPE::Clksrc = 13 at grid+0x92)
+                // required by FuseGen to emit each DDR byte-lane's DQS enable fuse.
+                wr_u16_mem(gd + 0x92ULL, 0x000DU);
+            }
             fn_sp2n_clksrc(dqs_o);
         }
 
@@ -3153,6 +3278,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             uint64_t phy_gsr = fn_get_gsr(chip);
             fn_setphy(gsr_o, phy_gsr);
             fn_setlogic(phy_gsr, gsr_o);
+            wr_ptr(phy_gsr + 0x20ULL, gsr_o);
             fn_sp2n_gsr(gsr_o);
         }
 
@@ -3258,6 +3384,47 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             }
         }
 
+        // GW5AST-138 OSER8_MEM strobe generators (TCLK_SOURCE="DQSW270", e.g. DDR3 u_dqs_gen)
+        // omit a hidden active-HIGH enable input at (dr, dc, 132) [CE2] from Iologic::getAllInPins().
+        // Official gowin.dll synthesizes a constant-HIGH LUT7 (INIT=0x5555, b22=6, u318=1) in the
+        // adjacent CFU tile (dr, dc_adj) and routes F7 (w=39) -> (dr, dc, 132). Reserve (dr, dc_adj)
+        // before placement so no user logic collides with LUT7.
+        struct OserDqsw270Enable { int16_t r = 0, c = 0, c_adj = 0; };
+        std::vector<OserDqsw270Enable> oser_dqsw270_enables;
+        {
+            std::set<std::pair<int16_t, int16_t>> seen_dqsw270_rc;
+            for (uint64_t iol_o : iol_objs) {
+                bool is_dqsw270 = false;
+                for (const auto& pr : inst_in_pins[iol_o]) {
+                    if (pr.lbl == "TCLK" && pr.net && net_drv.count(pr.net)) {
+                        const auto& drv = net_drv[pr.net];
+                        if (inst_type[drv.inst] == 13 && inst_sub[drv.inst] == 102 && drv.lbl == "DQSW270") {
+                            is_dqsw270 = true;
+                            break;
+                        }
+                    }
+                }
+                if (!is_dqsw270) continue;
+                int16_t dr = -1, dc = -1;
+                for (const auto& pr : inst_in_pins[iol_o]) {
+                    uint64_t nd = rd_ptr(pr.pin + 0x18);
+                    if (!nd) continue;
+                    int16_t nr = rd_i16_mem(nd), nc = rd_i16_mem(nd + 2);
+                    if (nr >= 1 && nr <= 109 && (nc == 1 || nc == 182)) { dr = nr; dc = nc; break; }
+                }
+                if (dr < 1 || (dc != 1 && dc != 182)) continue;
+                if (!seen_dqsw270_rc.insert({dr, dc}).second) continue;
+                int16_t dc_adj = (dc == 1) ? int16_t(2) : int16_t(181);
+                if (bridge.coord_to_id(dr, dc, 132) >= 0 && bridge.coord_to_id(dr, dc_adj, 39) >= 0) {
+                    oser_dqsw270_enables.push_back({dr, dc, dc_adj});
+                    if (!fixed_reserved_cfu_grid[dr * 184 + dc_adj]) {
+                        fixed_reserved_cfu_grid[dr * 184 + dc_adj] = 1U;
+                        ++fixed_reserved_cfu_cnt;
+                    }
+                }
+            }
+        }
+
         auto fixed_anchor_rc = [&](const std::vector<uint64_t>& members, int fb_r, int fb_c) -> std::pair<double, double> {
             double sr = 0.0, sc = 0.0;
             size_t cnt = 0;
@@ -3311,26 +3478,36 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         std::unordered_map<CsKey, int32_t, CsKeyHash> cs_map;
         std::unordered_map<uint64_t, uint64_t> d_net_to_reg;
         std::unordered_map<uint64_t, bool> reg_clk_inv;
+        std::unordered_map<uint64_t, bool> reg_is_fall;
         auto fn_has_inv_pin = reinterpret_cast<bool (*)(uint64_t)>(gw_req("?hasInvertInPin@Pin@NETLIST@@QEAA_NXZ"));
+        auto fn_get_reg_inv = reinterpret_cast<bool (*)(uint64_t)>(gw_opt("?getInvertFlag@Reg@NETLIST@@QEAA_NXZ"));
 
         for (uint64_t o : insts) {
             int t = inst_type[o];
             if (t != 50 && t != 70) continue;
             uint64_t clk_nt = 0, ce_nt = 0, sr_nt = 0, d_nt = 0;
-            bool clk_inv = false;
+            bool clk_inv = false, ce_inv = false, sr_inv = false;
             std::vector<int32_t> c60_cands;
             for (const auto& pr : inst_in_pins[o]) {
                 if (pr.lbl == "CLK" || (t == 70 && pr.lbl == "G")) {
                     clk_nt = pr.net;
                     if (pr.pin && fn_has_inv_pin(pr.pin)) clk_inv = true;
                 }
-                else if (pr.lbl == "CE" || (t == 70 && pr.lbl == "GE")) ce_nt = pr.net;
+                else if (pr.lbl == "CE" || (t == 70 && pr.lbl == "GE")) {
+                    ce_nt = pr.net;
+                    if (pr.pin && fn_has_inv_pin(pr.pin)) ce_inv = true;
+                }
                 else if (pr.lbl == "D") d_nt = pr.net;
-                else if (!sr_nt && (pr.lbl == "RESET" || pr.lbl == "CLEAR" || pr.lbl == "SET" || pr.lbl == "PRESET" || pr.lbl == "LSR")) sr_nt = pr.net;
+                else if (!sr_nt && (pr.lbl == "RESET" || pr.lbl == "CLEAR" || pr.lbl == "SET" || pr.lbl == "PRESET" || pr.lbl == "LSR")) {
+                    sr_nt = pr.net;
+                    if (pr.pin && fn_has_inv_pin(pr.pin)) sr_inv = true;
+                }
                 if (pr.lbl != "D" && pr.lbl != "CLK" && !(t == 70 && pr.lbl == "G")) c60_cands.push_back(get_c60_id(pr.net));
             }
             reg_clk_inv[o] = clk_inv;
-            int eff_sb = (t == 70 ? (1000 + inst_sub[o]) : inst_sub[o]) + (clk_inv ? 4000 : 0);
+            reg_is_fall[o] = clk_inv || (t == 50 && fn_get_reg_inv && fn_get_reg_inv(o));
+            int eff_sb = (t == 70 ? (1000 + inst_sub[o]) : inst_sub[o])
+                       + (clk_inv ? 4000 : 0) + (ce_inv ? 8000 : 0) + (sr_inv ? 16000 : 0);
             CsKey ck{eff_sb, clk_nt, ce_nt, sr_nt};
             auto [cit, _] = cs_map.emplace(ck, static_cast<int32_t>(cs_map.size()));
             reg_cs_id[o] = cit->second;
@@ -3937,31 +4114,51 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             for (uint64_t o : insts) if (is_comb_inst[o] && !in_topo.count(o)) topo_comb.push_back(o);
         }
 
-        std::unordered_map<uint64_t, double> net_drv_arr;
+        struct ReqPhase { double req = 1e9; bool half = false; };
+        auto merge_req_phase = [](std::unordered_map<uint64_t, ReqPhase>& m, uint64_t k, ReqPhase v) {
+            auto [it, ins] = m.emplace(k, v);
+            if (!ins && (v.req < it->second.req - 1e-9 || (std::abs(v.req - it->second.req) <= 1e-9 && v.half && !it->second.half))) {
+                it->second = v;
+            }
+        };
+        auto merge_pin_req_phase = [](std::unordered_map<PinKey, ReqPhase, PinKeyHash>& m, std::vector<PinKey>& ord, PinKey pk, ReqPhase v) {
+            auto [it, ins] = m.emplace(pk, v);
+            if (ins) ord.push_back(pk);
+            else if (v.req < it->second.req - 1e-9 || (std::abs(v.req - it->second.req) <= 1e-9 && v.half && !it->second.half)) {
+                it->second = v;
+            }
+        };
+
+        std::unordered_map<uint64_t, double> net_drv_arr, net_drv_arr_r, net_drv_arr_f;
         std::unordered_map<uint64_t, uint64_t> net_launch_clk;
         for (uint64_t o : insts) {
             int t = inst_type[o];
             if (is_comb_inst[o] && !(t == 6 && inst_sub[o] != 98)) continue;
             auto [l_clk, _] = inst_capture_clk_and_period(o);
-            double t_co = (t == 5) ? 2.15 : (t == 4) ? 2.30 : (t == 6) ? 0.56 : (t == 50 || t == 70) ? 0.36 : 0.70;
+            bool launch_fall = (t == 50 && reg_is_fall.count(o) && reg_is_fall[o]);
+            double t_co = (t == 5) ? 2.15 : (t == 4) ? 2.30 : (t == 6) ? 0.56 : (t == 50 || t == 70) ? (launch_fall ? 0.39 : 0.36) : 0.70;
             for (const auto& pr : inst_out_pins[o]) {
                 if (pr.net && !check_const(pr.net) && !clock_nets.count(pr.net) && !false_nets.count(pr.net)) {
                     if (t_co > net_drv_arr[pr.net]) {
                         net_drv_arr[pr.net] = t_co;
                         if (l_clk) net_launch_clk[pr.net] = l_clk;
                     }
+                    auto& amap = launch_fall ? net_drv_arr_f : net_drv_arr_r;
+                    auto [ait, ains] = amap.emplace(pr.net, t_co);
+                    if (!ains && t_co > ait->second) ait->second = t_co;
                 }
             }
         }
         for (uint64_t o : topo_comb) {
             int t = inst_type[o];
-            double base_out = 0.0;
+            double base_out = 0.0, base_out_r = -1e9, base_out_f = -1e9;
             uint64_t dom_cand = 0;
             for (const auto& pr : inst_in_pins[o]) {
                 if (!is_ssram_comb_pin(o, pr.lbl)) continue;
                 if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
                 if (!net_drv_arr.count(pr.net) && !net_drv.count(pr.net)) continue;
-                double pin_a = (net_drv_arr.count(pr.net) ? net_drv_arr[pr.net] : 0.0) + pin_wire_est(pr.net, o, pr.lbl);
+                double w_e = pin_wire_est(pr.net, o, pr.lbl);
+                double pin_a = (net_drv_arr.count(pr.net) ? net_drv_arr[pr.net] : 0.0) + w_e;
                 double cell_d = (t == 1) ? lut4_pin_d(pr.lbl)
                               : (t == 2) ? mux2_pin_d(pr.lbl)
                               : (t == 6) ? 0.52
@@ -3972,19 +4169,34 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     base_out = cand_out;
                     if (net_launch_clk.count(pr.net)) dom_cand = net_launch_clk[pr.net];
                 }
+                if (auto it_r = net_drv_arr_r.find(pr.net); it_r != net_drv_arr_r.end()) {
+                    base_out_r = std::max(base_out_r, it_r->second + w_e + cell_d);
+                }
+                if (auto it_f = net_drv_arr_f.find(pr.net); it_f != net_drv_arr_f.end()) {
+                    base_out_f = std::max(base_out_f, it_f->second + w_e + cell_d);
+                }
             }
             for (const auto& pr : inst_out_pins[o]) {
                 if (pr.net && !check_const(pr.net) && !false_nets.count(pr.net)) {
-                    double out_a = base_out + ((t == 106 && pr.lbl == "SUM") ? 0.26 : 0.0);
+                    double ex = (t == 106 && pr.lbl == "SUM") ? 0.26 : 0.0;
+                    double out_a = base_out + ex;
                     if (out_a > net_drv_arr[pr.net]) {
                         net_drv_arr[pr.net] = out_a;
                         if (dom_cand) net_launch_clk[pr.net] = dom_cand;
+                    }
+                    if (base_out_r > -1e8) {
+                        auto [it, ins] = net_drv_arr_r.emplace(pr.net, base_out_r + ex);
+                        if (!ins && base_out_r + ex > it->second) it->second = base_out_r + ex;
+                    }
+                    if (base_out_f > -1e8) {
+                        auto [it, ins] = net_drv_arr_f.emplace(pr.net, base_out_f + ex);
+                        if (!ins && base_out_f + ex > it->second) it->second = base_out_f + ex;
                     }
                 }
             }
         }
 
-        struct DomEp { uint64_t o = 0; std::string lbl; uint64_t nt = 0; double req = 0.0; };
+        struct DomEp { uint64_t o = 0; std::string lbl; uint64_t nt = 0; double req = 0.0; double req_half = 0.0; bool cap_fall = false; };
         std::unordered_map<uint64_t, std::vector<DomEp>> domain_endpoints;
         std::vector<uint64_t> domain_order;
         std::unordered_map<uint64_t, double> domain_periods;
@@ -3994,6 +4206,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             if (is_comb_inst[o] && !is_ram16_seq) continue;
             if (!is_ram16_seq && t != 3 && t != 4 && t != 5 && t != 7 && t != 20 && t != 50 && t != 70) continue;
             auto [dom_nt, raw_per] = inst_capture_clk_and_period(o);
+            bool cap_fall = (t == 50 && reg_is_fall.count(o) && reg_is_fall[o]);
             for (const auto& pr : inst_in_pins[o]) {
                 if (is_ram16_seq && starts_with(pr.lbl, "RAD")) continue;
                 if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
@@ -4007,51 +4220,99 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 domain_periods[eff_dom] = eff_per;
                 double per_use = (eff_per >= 100.0) ? 25.0 : eff_per;
                 double t_su = (t == 5) ? 0.85 : (t == 4) ? 1.05 : is_ram16_seq ? 0.28 : (t == 50 || t == 70) ? ((pr.lbl != "D") ? 0.38 : 0.22) : 0.65;
+                double req_full = per_use - t_su;
+                double req_half = 0.5 * per_use - t_su - (cap_fall ? 0.35 : 0.0);
                 if (!domain_endpoints.count(eff_dom)) domain_order.push_back(eff_dom);
-                domain_endpoints[eff_dom].push_back({o, pr.lbl, pr.net, per_use - t_su});
+                domain_endpoints[eff_dom].push_back({o, pr.lbl, pr.net, req_full, req_half, cap_fall});
             }
         }
 
         std::unordered_map<PinKey, double, PinKeyHash> pin_crit_map;
         std::vector<PinKey> pin_crit_order;
+        std::unordered_set<PinKey, PinKeyHash> pin_half_crit;
         std::unordered_map<uint64_t, double> net_dom_crit;
 
         for (uint64_t dom_nt : domain_order) {
             const auto& ep_list = domain_endpoints[dom_nt];
             if (ep_list.empty()) continue;
-            std::unordered_map<uint64_t, double> d_drv_req;
-            std::unordered_map<PinKey, double, PinKeyHash> d_pin_req;
+            std::unordered_map<uint64_t, ReqPhase> d_drv_req_r, d_drv_req_f;
+            std::unordered_map<PinKey, ReqPhase, PinKeyHash> d_pin_req_r, d_pin_req_f;
             std::vector<PinKey> d_pin_order;
+            std::unordered_set<PinKey, PinKeyHash> d_pin_seen;
+            auto reg_d_pin = [&](PinKey pk) {
+                if (d_pin_seen.insert(pk).second) d_pin_order.push_back(pk);
+            };
             double d_worst = 1e9, d_max_arr = 2.5;
 
             for (const auto& ep : ep_list) {
                 double w_ep = pin_wire_est(ep.nt, ep.o, ep.lbl);
-                double arr_v = (net_drv_arr.count(ep.nt) ? net_drv_arr[ep.nt] : 0.36) + w_ep;
                 PinKey pk{ep.o, ep.lbl};
-                auto [pit, pins] = d_pin_req.emplace(pk, ep.req);
-                if (pins) d_pin_order.push_back(pk);
-                else if (ep.req < pit->second) pit->second = ep.req;
-
-                double drv_r = ep.req - w_ep;
-                auto [dit, dins] = d_drv_req.emplace(ep.nt, drv_r);
-                if (!dins && drv_r < dit->second) dit->second = drv_r;
-                if (arr_v > d_max_arr) d_max_arr = arr_v;
-                if (ep.req - arr_v < d_worst) d_worst = ep.req - arr_v;
+                reg_d_pin(pk);
+                bool has_r = net_drv_arr_r.count(ep.nt) > 0;
+                bool has_f = net_drv_arr_f.count(ep.nt) > 0;
+                if (!has_r && !has_f) has_r = true;
+                if (!ep.cap_fall) {
+                    if (has_r) {
+                        double arr_r = (net_drv_arr_r.count(ep.nt) ? net_drv_arr_r[ep.nt] : 0.36) + w_ep;
+                        ReqPhase rp{ep.req, false};
+                        auto [pit, pins] = d_pin_req_r.emplace(pk, rp);
+                        if (!pins && rp.req < pit->second.req) pit->second = rp;
+                        merge_req_phase(d_drv_req_r, ep.nt, {ep.req - w_ep, false});
+                        if (arr_r > d_max_arr) d_max_arr = arr_r;
+                        if (ep.req - arr_r < d_worst) d_worst = ep.req - arr_r;
+                    }
+                    if (has_f) {
+                        double arr_f = net_drv_arr_f[ep.nt] + w_ep;
+                        ReqPhase rp{ep.req_half, true};
+                        auto [pit, pins] = d_pin_req_f.emplace(pk, rp);
+                        if (!pins && rp.req < pit->second.req) pit->second = rp;
+                        merge_req_phase(d_drv_req_f, ep.nt, {ep.req_half - w_ep, true});
+                        if (2.0 * arr_f > d_max_arr) d_max_arr = 2.0 * arr_f;
+                        double es = 2.0 * (ep.req_half - arr_f);
+                        if (es < d_worst) d_worst = es;
+                    }
+                } else {
+                    if (has_f) {
+                        double arr_f = net_drv_arr_f[ep.nt] + w_ep;
+                        ReqPhase rp{ep.req, false};
+                        auto [pit, pins] = d_pin_req_f.emplace(pk, rp);
+                        if (!pins && rp.req < pit->second.req) pit->second = rp;
+                        merge_req_phase(d_drv_req_f, ep.nt, {ep.req - w_ep, false});
+                        if (arr_f > d_max_arr) d_max_arr = arr_f;
+                        if (ep.req - arr_f < d_worst) d_worst = ep.req - arr_f;
+                    }
+                    if (has_r) {
+                        double arr_r = (net_drv_arr_r.count(ep.nt) ? net_drv_arr_r[ep.nt] : 0.36) + w_ep;
+                        ReqPhase rp{ep.req_half, true};
+                        auto [pit, pins] = d_pin_req_r.emplace(pk, rp);
+                        if (!pins && rp.req < pit->second.req) pit->second = rp;
+                        merge_req_phase(d_drv_req_r, ep.nt, {ep.req_half - w_ep, true});
+                        if (2.0 * arr_r > d_max_arr) d_max_arr = 2.0 * arr_r;
+                        double es = 2.0 * (ep.req_half - arr_r);
+                        if (es < d_worst) d_worst = es;
+                    }
+                }
             }
             if (d_worst > 1e8) d_worst = 0.0;
 
             for (size_t ri = topo_comb.size(); ri > 0; --ri) {
                 uint64_t o = topo_comb[ri - 1];
                 int t = inst_type[o];
-                bool has_out = false;
-                double min_out = 0.0;
+                bool has_out_r = false, has_out_f = false;
+                ReqPhase min_out_r{1e9, false}, min_out_f{1e9, false};
                 for (const auto& pr : inst_out_pins[o]) {
-                    if (pr.net && d_drv_req.count(pr.net)) {
-                        double rv = d_drv_req[pr.net] - ((t == 106 && pr.lbl == "SUM") ? 0.26 : 0.0);
-                        if (!has_out || rv < min_out) { min_out = rv; has_out = true; }
+                    if (!pr.net) continue;
+                    double ex = (t == 106 && pr.lbl == "SUM") ? 0.26 : 0.0;
+                    if (auto it = d_drv_req_r.find(pr.net); it != d_drv_req_r.end()) {
+                        ReqPhase rv{it->second.req - ex, it->second.half};
+                        if (!has_out_r || rv.req < min_out_r.req) { min_out_r = rv; has_out_r = true; }
+                    }
+                    if (auto it = d_drv_req_f.find(pr.net); it != d_drv_req_f.end()) {
+                        ReqPhase rv{it->second.req - ex, it->second.half};
+                        if (!has_out_f || rv.req < min_out_f.req) { min_out_f = rv; has_out_f = true; }
                     }
                 }
-                if (!has_out) continue;
+                if (!has_out_r && !has_out_f) continue;
                 for (const auto& pr : inst_in_pins[o]) {
                     if (!is_ssram_comb_pin(o, pr.lbl)) continue;
                     if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
@@ -4060,15 +4321,22 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                                   : (t == 6) ? 0.52
                                   : (t == 2) ? mux2_pin_d(pr.lbl)
                                   : (t == 1) ? lut4_pin_d(pr.lbl) : 2.55;
-                    double in_r = min_out - cell_d;
+                    double w_e = pin_wire_est(pr.net, o, pr.lbl);
                     PinKey pk{o, pr.lbl};
-                    auto [pit, pins] = d_pin_req.emplace(pk, in_r);
-                    if (pins) d_pin_order.push_back(pk);
-                    else if (in_r < pit->second) pit->second = in_r;
-
-                    double drv_r = in_r - pin_wire_est(pr.net, o, pr.lbl);
-                    auto [dit, dins] = d_drv_req.emplace(pr.net, drv_r);
-                    if (!dins && drv_r < dit->second) dit->second = drv_r;
+                    if (has_out_r && net_drv_arr_r.count(pr.net)) {
+                        reg_d_pin(pk);
+                        ReqPhase in_r{min_out_r.req - cell_d, min_out_r.half};
+                        auto [pit, pins] = d_pin_req_r.emplace(pk, in_r);
+                        if (!pins && in_r.req < pit->second.req) pit->second = in_r;
+                        merge_req_phase(d_drv_req_r, pr.net, {in_r.req - w_e, in_r.half});
+                    }
+                    if (has_out_f && net_drv_arr_f.count(pr.net)) {
+                        reg_d_pin(pk);
+                        ReqPhase in_f{min_out_f.req - cell_d, min_out_f.half};
+                        auto [pit, pins] = d_pin_req_f.emplace(pk, in_f);
+                        if (!pins && in_f.req < pit->second.req) pit->second = in_f;
+                        merge_req_phase(d_drv_req_f, pr.net, {in_f.req - w_e, in_f.half});
+                    }
                 }
             }
 
@@ -4078,16 +4346,29 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                          : (d_worst >= std::max(1.5, 0.18 * raw_dom_per)) ? 0.42 : 0.99;
 
             for (const auto& pk : d_pin_order) {
-                double req_p = d_pin_req[pk];
                 uint64_t nt_in = 0;
                 for (const auto& pr : inst_in_pins[pk.inst]) if (pr.lbl == pk.lbl) { nt_in = pr.net; break; }
                 if (!nt_in || false_nets.count(nt_in)) continue;
-                double arr_p = (net_drv_arr.count(nt_in) ? net_drv_arr[nt_in] : 0.36) + pin_wire_est(nt_in, pk.inst, pk.lbl);
-                double rel_slk = std::max(0.0, (req_p - arr_p) - d_worst);
+                double w_e = pin_wire_est(nt_in, pk.inst, pk.lbl);
+                double eff_slk = 1e9;
+                bool is_half_dom = false;
+                if (auto itr = d_pin_req_r.find(pk); itr != d_pin_req_r.end()) {
+                    double ar = (net_drv_arr_r.count(nt_in) ? net_drv_arr_r[nt_in] : 0.36) + w_e;
+                    double s = (itr->second.half ? 2.0 : 1.0) * (itr->second.req - ar);
+                    if (s < eff_slk) { eff_slk = s; is_half_dom = itr->second.half; }
+                }
+                if (auto itf = d_pin_req_f.find(pk); itf != d_pin_req_f.end() && net_drv_arr_f.count(nt_in)) {
+                    double af = net_drv_arr_f[nt_in] + w_e;
+                    double s = (itf->second.half ? 2.0 : 1.0) * (itf->second.req - af);
+                    if (s < eff_slk) { eff_slk = s; is_half_dom = itf->second.half; }
+                }
+                if (eff_slk > 1e8) continue;
+                double rel_slk = std::max(0.0, eff_slk - d_worst);
                 double cc = std::min(d_cap, std::max(0.05, d_cap * (1.0 - rel_slk / d_span)));
                 auto [cit, cins] = pin_crit_map.emplace(pk, cc);
                 if (cins) pin_crit_order.push_back(pk);
                 else if (cc > cit->second) cit->second = cc;
+                if (is_half_dom && cc >= 0.55) pin_half_crit.insert(pk);
                 double cur_nd = net_dom_crit.count(nt_in) ? net_dom_crit[nt_in] : 0.05;
                 if (cc > cur_nd) net_dom_crit[nt_in] = cc;
             }
@@ -4181,11 +4462,11 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             auto du_it = inst_to_unit.find(drv_o);
             if (du_it == inst_to_unit.end()) continue;
             int32_t u_drv = du_it->second;
-            bool drv_hard = (inst_type[drv_o] == 4 || inst_type[drv_o] == 5);
+            bool drv_hard = (inst_type[drv_o] == 4 || inst_type[drv_o] == 5 || inst_type[drv_o] == 211);
 
             std::vector<int32_t> u_order;
             std::unordered_map<int32_t, double> u_max_c;
-            std::unordered_set<int32_t> u_hard, u_fb;
+            std::unordered_set<int32_t> u_hard, u_fb, u_half;
             if (auto sit = net_sinks_inst.find(nt); sit != net_sinks_inst.end()) {
                 for (const auto& snk : sit->second) {
                     auto su_it = inst_to_unit.find(snk.inst);
@@ -4195,8 +4476,9 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     auto [mit, mins] = u_max_c.emplace(u_s, cc);
                     if (mins) u_order.push_back(u_s);
                     else if (cc > mit->second) mit->second = cc;
-                    if (inst_type[snk.inst] == 4 || inst_type[snk.inst] == 5) u_hard.insert(u_s);
+                    if (inst_type[snk.inst] == 4 || inst_type[snk.inst] == 5 || inst_type[snk.inst] == 211) u_hard.insert(u_s);
                     if (fb_edge_boost.count(PinKey{snk.inst, snk.lbl})) u_fb.insert(u_s);
+                    if (pin_half_crit.count(PinKey{snk.inst, snk.lbl})) u_half.insert(u_s);
                 }
             }
             if (u_order.empty()) continue;
@@ -4212,8 +4494,10 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 int32_t u_s = u_order[0];
                 double mc = u_max_c[u_s];
                 double w = 1.05 + 14.5 * std::pow(mc, 3.5);
-                if (drv_hard || u_hard.count(u_s)) w *= 1.35;
-                if (u_fb.count(u_s)) w *= 1.35;
+                bool is_hb = (drv_hard || u_hard.count(u_s) > 0);
+                if (is_hb) w *= 1.35;
+                if (u_fb.count(u_s)) w *= is_hb ? 2.50 : 1.35;
+                if (u_half.count(u_s)) w *= 2.50;
                 pnet_units.push_back(u_drv);
                 pnet_units.push_back(u_s);
                 pnet_offsets.push_back(static_cast<int32_t>(pnet_units.size()));
@@ -4235,7 +4519,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 std::vector<std::pair<double, int32_t>> crit_stars;
                 for (int32_t u_s : u_order) {
                     double mc = u_max_c[u_s];
-                    if (mc >= 0.36 || u_fb.count(u_s)) crit_stars.emplace_back(mc, u_s);
+                    if (mc >= 0.36 || u_fb.count(u_s) || u_half.count(u_s)) crit_stars.emplace_back(mc, u_s);
                 }
                 std::sort(crit_stars.begin(), crit_stars.end(), [](const auto& a, const auto& b) { return a > b; });
                 if (crit_stars.size() > 96) crit_stars.resize(96);
@@ -4246,8 +4530,10 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     double norm_k = std::max(1.0, std::pow(eff_n, 0.62));
                     for (auto [mc, u_s] : crit_stars) {
                         double ws = (14.5 * std::pow(mc, 3.5)) / norm_k;
-                        if ((drv_hard || u_hard.count(u_s)) && deg_u <= 32) ws *= 1.30;
-                        if (u_fb.count(u_s)) ws *= (deg_u > 24) ? 1.30 : 1.75;
+                        bool is_hb = (drv_hard || u_hard.count(u_s) > 0);
+                        if (is_hb && deg_u <= 32) ws *= 1.30;
+                        if (u_fb.count(u_s)) ws *= is_hb ? 2.50 : ((deg_u > 24) ? 1.30 : 1.75);
+                        if (u_half.count(u_s)) ws *= 2.50;
                         pnet_units.push_back(u_drv);
                         pnet_units.push_back(u_s);
                         pnet_offsets.push_back(static_cast<int32_t>(pnet_units.size()));
@@ -4286,6 +4572,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         int32_t num_bsram_sites = 0;
         for (int16_t r = 1; r < 110; ++r) {
             for (int16_t c = 1; c < 183; ++c) {
+                if (c <= 5) continue; // Avoid gowin.dll 0x5C0FCC start_col==0 4E80..01 packet without MASK21904
                 uint64_t g = fn_getgrid(chip, r, c);
                 if (g && rd_u8_mem(g + 0x1c) && fn_get_bsram(chip, r, c, 0)) {
                     bsram_rc_arr.push_back(r);
@@ -4354,14 +4641,18 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         for (const auto& [nt, cnt] : net_in_cnt) {
             net_slope[nt] = 0.041 + ((cnt >= 64) ? 0.023 : ((cnt >= 16) ? 0.010 : 0.0));
         }
-        std::unordered_map<uint64_t, double> seq_launch_arr;
+        std::unordered_map<uint64_t, double> seq_launch_arr, seq_launch_arr_r, seq_launch_arr_f;
         for (uint64_t o : insts) {
             int t = inst_type[o];
             if (is_comb_inst[o] && !(t == 6 && inst_sub[o] != 98)) continue;
-            double t_co = (t == 5) ? 2.15 : (t == 4) ? 2.30 : (t == 6) ? 0.56 : (t == 50 || t == 70) ? 0.36 : 0.70;
+            bool launch_fall = (t == 50 && reg_is_fall.count(o) && reg_is_fall[o]);
+            double t_co = (t == 5) ? 2.15 : (t == 4) ? 2.30 : (t == 6) ? 0.56 : (t == 50 || t == 70) ? (launch_fall ? 0.39 : 0.36) : 0.70;
             for (const auto& pr : inst_out_pins[o]) {
                 if (pr.net && !check_const(pr.net) && !clock_nets.count(pr.net) && !false_nets.count(pr.net)) {
                     if (t_co > seq_launch_arr[pr.net]) seq_launch_arr[pr.net] = t_co;
+                    auto& amap = launch_fall ? seq_launch_arr_f : seq_launch_arr_r;
+                    auto [ait, ains] = amap.emplace(pr.net, t_co);
+                    if (!ains && t_co > ait->second) ait->second = t_co;
                 }
             }
         }
@@ -4383,7 +4674,14 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             int32_t su = inst_to_unit.count(snk_o) ? inst_to_unit[snk_o] : -1;
             if (du < 0 || su < 0 || du == su) return 0.0;
             double sl = net_slope.count(nt) ? net_slope[nt] : 0.041;
-            return 0.34 + sl * (std::abs(ur_py[du] - ur_py[su]) + std::abs(uc_py[du] - uc_py[su]));
+            int dist = std::abs(ur_py[du] - ur_py[su]) + std::abs(uc_py[du] - uc_py[su]);
+            double dly = 0.34 + sl * dist;
+            // GW5AST-138B silicon wire laws:
+            // 1) MUX2/O (OF) -> different unit in same tile (d==0) takes ~0.88-1.13ns detour vs ~0.32ns at d==1.
+            if (dist == 0 && net_drv.count(nt) && inst_type[net_drv[nt].inst] == 2) dly += 0.60;
+            // 2) CLS3 (slots 6..7) Q/F/OF exit takes ~0.76-0.93ns vs ~0.15-0.38ns for CLS0..2 (slots 0..5).
+            if (out_slot[du] >= 6 && (unit_kind[du] == 5 || unit_kind[du] == 6 || unit_kind[du] == 7)) dly += 0.45;
+            return dly;
         };
 
         std::unordered_map<PinKey, double, PinKeyHash> pin_cong_excess;
@@ -4414,41 +4712,65 @@ int run_internal_pnr_worker(std::string_view out_dir) {
 
         struct DomStaMeta {
             uint64_t dom_nt = 0;
-            std::unordered_map<PinKey, double, PinKeyHash> d_pin_req;
+            std::unordered_map<PinKey, ReqPhase, PinKeyHash> d_pin_req_r, d_pin_req_f;
             std::vector<PinKey> d_pin_order;
             double worst_slk = 0.0;
             double max_arr = 2.5;
         };
 
-        std::unordered_map<uint64_t, double> pl_drv_arr;
+        std::unordered_map<uint64_t, double> pl_drv_arr, pl_drv_arr_r, pl_drv_arr_f;
         std::unordered_map<PinKey, double, PinKeyHash> pl_pin_req;
+        std::unordered_map<PinKey, double, PinKeyHash> pl_pin_arr_drv;
+        std::unordered_map<PinKey, double, PinKeyHash> pl_pin_scale;
+        std::unordered_map<PinKey, double, PinKeyHash> pl_pin_eff_slk;
         std::vector<PinKey> pl_pin_order;
         std::vector<DomStaMeta> dom_sta_meta;
 
         auto compute_placed_sta = [&]() {
             pl_drv_arr = seq_launch_arr;
+            pl_drv_arr_r = seq_launch_arr_r;
+            pl_drv_arr_f = seq_launch_arr_f;
             pl_pin_req.clear();
+            pl_pin_arr_drv.clear();
+            pl_pin_scale.clear();
+            pl_pin_eff_slk.clear();
             pl_pin_order.clear();
             dom_sta_meta.clear();
 
             for (uint64_t o : topo_comb) {
                 int t = inst_type[o];
-                double base_out = 0.0;
+                double base_out = 0.0, base_out_r = -1e9, base_out_f = -1e9;
                 for (const auto& pr : inst_in_pins[o]) {
                     if (!is_ssram_comb_pin(o, pr.lbl)) continue;
                     if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
                     if (!pl_drv_arr.count(pr.net) && !net_drv.count(pr.net)) continue;
-                    double pin_a = (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.0) + pl_wire_delay(pr.net, o, pr.lbl);
+                    double w_e = pl_wire_delay(pr.net, o, pr.lbl);
+                    double pin_a = (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.0) + w_e;
                     double cell_d = (t == 1) ? lut4_pin_d(pr.lbl)
                                   : (t == 2) ? mux2_pin_d(pr.lbl)
                                   : (t == 6) ? 0.52
                                   : (t == 106) ? (pr.lbl == "CIN" ? 0.045 : 0.30) : 2.55;
                     if (pin_a + cell_d > base_out) base_out = pin_a + cell_d;
+                    if (auto itr = pl_drv_arr_r.find(pr.net); itr != pl_drv_arr_r.end()) {
+                        base_out_r = std::max(base_out_r, itr->second + w_e + cell_d);
+                    }
+                    if (auto itf = pl_drv_arr_f.find(pr.net); itf != pl_drv_arr_f.end()) {
+                        base_out_f = std::max(base_out_f, itf->second + w_e + cell_d);
+                    }
                 }
                 for (const auto& pr : inst_out_pins[o]) {
                     if (pr.net && !check_const(pr.net) && !false_nets.count(pr.net)) {
-                        double out_a = base_out + ((t == 106 && pr.lbl == "SUM") ? 0.26 : 0.0);
+                        double ex = (t == 106 && pr.lbl == "SUM") ? 0.26 : 0.0;
+                        double out_a = base_out + ex;
                         if (out_a > pl_drv_arr[pr.net]) pl_drv_arr[pr.net] = out_a;
+                        if (base_out_r > -1e8) {
+                            auto [it, ins] = pl_drv_arr_r.emplace(pr.net, base_out_r + ex);
+                            if (!ins && base_out_r + ex > it->second) it->second = base_out_r + ex;
+                        }
+                        if (base_out_f > -1e8) {
+                            auto [it, ins] = pl_drv_arr_f.emplace(pr.net, base_out_f + ex);
+                            if (!ins && base_out_f + ex > it->second) it->second = base_out_f + ex;
+                        }
                     }
                 }
             }
@@ -4460,36 +4782,81 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 dm.dom_nt = dom_nt;
                 dm.worst_slk = 1e9;
                 dm.max_arr = 2.5;
-                std::unordered_map<uint64_t, double> d_drv_req;
+                std::unordered_map<uint64_t, ReqPhase> d_drv_req_r, d_drv_req_f;
+                std::unordered_set<PinKey, PinKeyHash> d_pin_seen;
+                auto reg_d_pin = [&](PinKey pk) {
+                    if (d_pin_seen.insert(pk).second) dm.d_pin_order.push_back(pk);
+                };
 
                 for (const auto& ep : ep_list) {
                     double w_ep = pl_wire_delay(ep.nt, ep.o, ep.lbl);
-                    double arr_v = (pl_drv_arr.count(ep.nt) ? pl_drv_arr[ep.nt] : 0.36) + w_ep;
                     PinKey pk{ep.o, ep.lbl};
-                    auto [pit, pins] = dm.d_pin_req.emplace(pk, ep.req);
-                    if (pins) dm.d_pin_order.push_back(pk);
-                    else if (ep.req < pit->second) pit->second = ep.req;
-
-                    double drv_r = ep.req - w_ep;
-                    auto [dit, dins] = d_drv_req.emplace(ep.nt, drv_r);
-                    if (!dins && drv_r < dit->second) dit->second = drv_r;
-                    if (arr_v > dm.max_arr) dm.max_arr = arr_v;
-                    if (ep.req - arr_v < dm.worst_slk) dm.worst_slk = ep.req - arr_v;
+                    reg_d_pin(pk);
+                    bool has_r = pl_drv_arr_r.count(ep.nt) > 0;
+                    bool has_f = pl_drv_arr_f.count(ep.nt) > 0;
+                    if (!has_r && !has_f) has_r = true;
+                    if (!ep.cap_fall) {
+                        if (has_r) {
+                            double arr_r = (pl_drv_arr_r.count(ep.nt) ? pl_drv_arr_r[ep.nt] : 0.36) + w_ep;
+                            ReqPhase rp{ep.req, false};
+                            auto [pit, pins] = dm.d_pin_req_r.emplace(pk, rp);
+                            if (!pins && rp.req < pit->second.req) pit->second = rp;
+                            merge_req_phase(d_drv_req_r, ep.nt, {ep.req - w_ep, false});
+                            if (arr_r > dm.max_arr) dm.max_arr = arr_r;
+                            if (ep.req - arr_r < dm.worst_slk) dm.worst_slk = ep.req - arr_r;
+                        }
+                        if (has_f) {
+                            double arr_f = pl_drv_arr_f[ep.nt] + w_ep;
+                            ReqPhase rp{ep.req_half, true};
+                            auto [pit, pins] = dm.d_pin_req_f.emplace(pk, rp);
+                            if (!pins && rp.req < pit->second.req) pit->second = rp;
+                            merge_req_phase(d_drv_req_f, ep.nt, {ep.req_half - w_ep, true});
+                            if (2.0 * arr_f > dm.max_arr) dm.max_arr = 2.0 * arr_f;
+                            double es = 2.0 * (ep.req_half - arr_f);
+                            if (es < dm.worst_slk) dm.worst_slk = es;
+                        }
+                    } else {
+                        if (has_f) {
+                            double arr_f = pl_drv_arr_f[ep.nt] + w_ep;
+                            ReqPhase rp{ep.req, false};
+                            auto [pit, pins] = dm.d_pin_req_f.emplace(pk, rp);
+                            if (!pins && rp.req < pit->second.req) pit->second = rp;
+                            merge_req_phase(d_drv_req_f, ep.nt, {ep.req - w_ep, false});
+                            if (arr_f > dm.max_arr) dm.max_arr = arr_f;
+                            if (ep.req - arr_f < dm.worst_slk) dm.worst_slk = ep.req - arr_f;
+                        }
+                        if (has_r) {
+                            double arr_r = (pl_drv_arr_r.count(ep.nt) ? pl_drv_arr_r[ep.nt] : 0.36) + w_ep;
+                            ReqPhase rp{ep.req_half, true};
+                            auto [pit, pins] = dm.d_pin_req_r.emplace(pk, rp);
+                            if (!pins && rp.req < pit->second.req) pit->second = rp;
+                            merge_req_phase(d_drv_req_r, ep.nt, {ep.req_half - w_ep, true});
+                            if (2.0 * arr_r > dm.max_arr) dm.max_arr = 2.0 * arr_r;
+                            double es = 2.0 * (ep.req_half - arr_r);
+                            if (es < dm.worst_slk) dm.worst_slk = es;
+                        }
+                    }
                 }
                 if (dm.worst_slk > 1e8) dm.worst_slk = 0.0;
 
                 for (size_t ri = topo_comb.size(); ri > 0; --ri) {
                     uint64_t o = topo_comb[ri - 1];
                     int t = inst_type[o];
-                    bool has_out = false;
-                    double min_out = 0.0;
+                    bool has_out_r = false, has_out_f = false;
+                    ReqPhase min_out_r{1e9, false}, min_out_f{1e9, false};
                     for (const auto& pr : inst_out_pins[o]) {
-                        if (pr.net && d_drv_req.count(pr.net)) {
-                            double rv = d_drv_req[pr.net] - ((t == 106 && pr.lbl == "SUM") ? 0.26 : 0.0);
-                            if (!has_out || rv < min_out) { min_out = rv; has_out = true; }
+                        if (!pr.net) continue;
+                        double ex = (t == 106 && pr.lbl == "SUM") ? 0.26 : 0.0;
+                        if (auto it = d_drv_req_r.find(pr.net); it != d_drv_req_r.end()) {
+                            ReqPhase rv{it->second.req - ex, it->second.half};
+                            if (!has_out_r || rv.req < min_out_r.req) { min_out_r = rv; has_out_r = true; }
+                        }
+                        if (auto it = d_drv_req_f.find(pr.net); it != d_drv_req_f.end()) {
+                            ReqPhase rv{it->second.req - ex, it->second.half};
+                            if (!has_out_f || rv.req < min_out_f.req) { min_out_f = rv; has_out_f = true; }
                         }
                     }
-                    if (!has_out) continue;
+                    if (!has_out_r && !has_out_f) continue;
                     for (const auto& pr : inst_in_pins[o]) {
                         if (!is_ssram_comb_pin(o, pr.lbl)) continue;
                         if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
@@ -4498,23 +4865,56 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                                       : (t == 6) ? 0.52
                                       : (t == 2) ? mux2_pin_d(pr.lbl)
                                       : (t == 1) ? lut4_pin_d(pr.lbl) : 2.55;
-                        double in_r = min_out - cell_d;
+                        double w_e = pl_wire_delay(pr.net, o, pr.lbl);
                         PinKey pk{o, pr.lbl};
-                        auto [pit, pins] = dm.d_pin_req.emplace(pk, in_r);
-                        if (pins) dm.d_pin_order.push_back(pk);
-                        else if (in_r < pit->second) pit->second = in_r;
-
-                        double drv_r = in_r - pl_wire_delay(pr.net, o, pr.lbl);
-                        auto [dit, dins] = d_drv_req.emplace(pr.net, drv_r);
-                        if (!dins && drv_r < dit->second) dit->second = drv_r;
+                        if (has_out_r && pl_drv_arr_r.count(pr.net)) {
+                            reg_d_pin(pk);
+                            ReqPhase in_r{min_out_r.req - cell_d, min_out_r.half};
+                            auto [pit, pins] = dm.d_pin_req_r.emplace(pk, in_r);
+                            if (!pins && in_r.req < pit->second.req) pit->second = in_r;
+                            merge_req_phase(d_drv_req_r, pr.net, {in_r.req - w_e, in_r.half});
+                        }
+                        if (has_out_f && pl_drv_arr_f.count(pr.net)) {
+                            reg_d_pin(pk);
+                            ReqPhase in_f{min_out_f.req - cell_d, min_out_f.half};
+                            auto [pit, pins] = dm.d_pin_req_f.emplace(pk, in_f);
+                            if (!pins && in_f.req < pit->second.req) pit->second = in_f;
+                            merge_req_phase(d_drv_req_f, pr.net, {in_f.req - w_e, in_f.half});
+                        }
                     }
                 }
 
                 for (const auto& pk : dm.d_pin_order) {
-                    double v_pr = dm.d_pin_req[pk];
-                    auto [git, gins] = pl_pin_req.emplace(pk, v_pr);
-                    if (gins) pl_pin_order.push_back(pk);
-                    else if (v_pr < git->second) git->second = v_pr;
+                    uint64_t nt_in = 0;
+                    for (const auto& pr : inst_in_pins[pk.inst]) if (pr.lbl == pk.lbl) { nt_in = pr.net; break; }
+                    if (!nt_in || false_nets.count(nt_in) || clock_nets.count(nt_in) || check_const(nt_in)) continue;
+                    double w_e = pl_wire_delay(nt_in, pk.inst, pk.lbl);
+                    double best_es = 1e9, best_req = 0.0, best_arr_d = 0.36, best_sc = 1.0;
+                    if (auto itr = dm.d_pin_req_r.find(pk); itr != dm.d_pin_req_r.end()) {
+                        double ad = pl_drv_arr_r.count(nt_in) ? pl_drv_arr_r[nt_in] : 0.36;
+                        double sc = itr->second.half ? 2.0 : 1.0;
+                        double es = sc * (itr->second.req - (ad + w_e));
+                        if (es < best_es) { best_es = es; best_req = itr->second.req; best_arr_d = ad; best_sc = sc; }
+                    }
+                    if (auto itf = dm.d_pin_req_f.find(pk); itf != dm.d_pin_req_f.end() && pl_drv_arr_f.count(nt_in)) {
+                        double ad = pl_drv_arr_f[nt_in];
+                        double sc = itf->second.half ? 2.0 : 1.0;
+                        double es = sc * (itf->second.req - (ad + w_e));
+                        if (es < best_es) { best_es = es; best_req = itf->second.req; best_arr_d = ad; best_sc = sc; }
+                    }
+                    if (best_es > 1e8) continue;
+                    auto [git, gins] = pl_pin_eff_slk.emplace(pk, best_es);
+                    if (gins) {
+                        pl_pin_order.push_back(pk);
+                        pl_pin_req[pk] = best_req;
+                        pl_pin_arr_drv[pk] = best_arr_d;
+                        pl_pin_scale[pk] = best_sc;
+                    } else if (best_es < git->second) {
+                        git->second = best_es;
+                        pl_pin_req[pk] = best_req;
+                        pl_pin_arr_drv[pk] = best_arr_d;
+                        pl_pin_scale[pk] = best_sc;
+                    }
                 }
                 dom_sta_meta.push_back(std::move(dm));
             }
@@ -4529,22 +4929,25 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         for (int mm_sweep = 0; mm_sweep < 6; ++mm_sweep) {
             compute_placed_sta();
             std::unordered_map<int32_t, double> unit_worst_slk;
+            std::unordered_set<int32_t> unit_is_half;
             for (const auto& pk : pl_pin_order) {
-                double req_p = pl_pin_req[pk];
                 uint64_t nt_in = 0;
                 for (const auto& pr : inst_in_pins[pk.inst]) if (pr.lbl == pk.lbl) { nt_in = pr.net; break; }
-                if (!nt_in || false_nets.count(nt_in) || clock_nets.count(nt_in) || false_nets.count(nt_in)) continue;
-                double slk_p = req_p - ((pl_drv_arr.count(nt_in) ? pl_drv_arr[nt_in] : 0.36) + pl_wire_delay(nt_in, pk.inst, pk.lbl));
+                if (!nt_in || false_nets.count(nt_in) || clock_nets.count(nt_in)) continue;
+                double slk_p = pl_pin_eff_slk[pk];
                 if (slk_p >= 2.80) continue;
+                bool is_hf = (pl_pin_scale[pk] > 1.5);
                 int32_t su = inst_to_unit.count(pk.inst) ? inst_to_unit[pk.inst] : -1;
                 if (su >= 0 && (unit_kind[su] == 5 || unit_kind[su] == 6 || unit_kind[su] == 7)) {
                     auto [it, ins] = unit_worst_slk.emplace(su, slk_p);
                     if (!ins && slk_p < it->second) it->second = slk_p;
+                    if (is_hf) unit_is_half.insert(su);
                 }
                 int32_t du = net_drv_unit.count(nt_in) ? net_drv_unit[nt_in] : -1;
                 if (du >= 0 && (unit_kind[du] == 5 || unit_kind[du] == 6 || unit_kind[du] == 7)) {
                     auto [it, ins] = unit_worst_slk.emplace(du, slk_p);
                     if (!ins && slk_p < it->second) it->second = slk_p;
+                    if (is_hf) unit_is_half.insert(du);
                 }
             }
             if (unit_worst_slk.empty()) break;
@@ -4559,8 +4962,9 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             for (auto [u, u_slk] : cand_units) {
                 int cur_r = ur_py[u], cur_c = uc_py[u];
                 int32_t uk = unit_kind[u];
-                int min_dist = (u_slk < 0.45) ? 1 : 3;
-                double min_gain = (u_slk < 0.45) ? 0.045 : ((u_slk < 0.85) ? 0.14 : 0.25);
+                bool u_hf = unit_is_half.count(u) > 0;
+                int min_dist = (u_slk < 0.45 || u_hf) ? 1 : 3;
+                double min_gain = (u_slk < 0.45) ? (u_hf ? 0.030 : 0.045) : ((u_slk < 0.85) ? 0.14 : 0.25);
                 int r_lo_b = 999, r_hi_b = -999, c_lo_b = 999, c_hi_b = -999;
                 auto upd_bbox = [&](int rr, int cc) {
                     if (rr < r_lo_b) r_lo_b = rr;
@@ -4570,8 +4974,18 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 };
 
                 std::vector<L1Quad> in_env, out_env;
+                std::vector<std::pair<int, int>> in_mux_rcs, out_mux_rcs;
+                auto add_mux_rc = [](std::vector<std::pair<int, int>>& vec, int rr, int cc) {
+                    for (const auto& p : vec) if (p.first == rr && p.second == cc) return;
+                    vec.emplace_back(rr, cc);
+                };
+                auto hit_mux_rc = [](const std::vector<std::pair<int, int>>& vec, int rr, int cc) -> bool {
+                    for (const auto& p : vec) if (p.first == rr && p.second == cc) return true;
+                    return false;
+                };
                 double cur_w = 0.0, cur_min_in = 99.0;
                 int mid_r = cur_r, mid_c = cur_c;
+                bool cur_cls3 = (out_slot[u] >= 6 && (uk == 5 || uk == 6 || uk == 7));
 
                 if (uk == 6) {
                     std::vector<L1Term> in_terms, out_terms;
@@ -4582,8 +4996,11 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                             if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
                             int32_t du = net_drv_unit.count(pr.net) ? net_drv_unit[pr.net] : -1;
                             if (du >= 0 && du != u && pl_pin_req.count({ro, pr.lbl})) {
-                                double b_i = pl_pin_req[{ro, pr.lbl}] - (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36) - 0.34 - get_cong_ex(ro, pr.lbl);
-                                in_terms.push_back({ur_py[du], uc_py[du], net_slope.count(pr.net) ? net_slope[pr.net] : 0.041, b_i});
+                                double sc = pl_pin_scale[{ro, pr.lbl}];
+                                double ad = pl_pin_arr_drv[{ro, pr.lbl}];
+                                double b_i = sc * (pl_pin_req[{ro, pr.lbl}] - ad - 0.34 - get_cong_ex(ro, pr.lbl));
+                                in_terms.push_back({ur_py[du], uc_py[du], sc * (net_slope.count(pr.net) ? net_slope[pr.net] : 0.041), b_i});
+                                if (net_drv.count(pr.net) && inst_type[net_drv[pr.net].inst] == 2) add_mux_rc(in_mux_rcs, ur_py[du], uc_py[du]);
                                 upd_bbox(ur_py[du], uc_py[du]);
                             }
                         }
@@ -4592,12 +5009,18 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                         ro = lfit->second.ro;
                         if (auto rdit = pl_pin_req.find({ro, "D"}); rdit != pl_pin_req.end()) {
                             double req_d = rdit->second;
+                            double sc_d = pl_pin_scale[{ro, "D"}];
                             for (const auto& pr : inst_in_pins[lo]) {
                                 if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
                                 int32_t du = net_drv_unit.count(pr.net) ? net_drv_unit[pr.net] : -1;
                                 if (du >= 0 && du != u) {
-                                    double b_i = (req_d - lut4_pin_d(pr.lbl)) - (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36) - 0.34 - get_cong_ex(lo, pr.lbl);
-                                    in_terms.push_back({ur_py[du], uc_py[du], net_slope.count(pr.net) ? net_slope[pr.net] : 0.041, b_i});
+                                    PinKey lpk{lo, pr.lbl};
+                                    double sc = pl_pin_scale.count(lpk) ? pl_pin_scale[lpk] : sc_d;
+                                    double ad = pl_pin_arr_drv.count(lpk) ? pl_pin_arr_drv[lpk] : (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36);
+                                    double req_use = pl_pin_req.count(lpk) ? pl_pin_req[lpk] : (req_d - lut4_pin_d(pr.lbl));
+                                    double b_i = sc * (req_use - ad - 0.34 - get_cong_ex(lo, pr.lbl));
+                                    in_terms.push_back({ur_py[du], uc_py[du], sc * (net_slope.count(pr.net) ? net_slope[pr.net] : 0.041), b_i});
+                                    if (net_drv.count(pr.net) && inst_type[net_drv[pr.net].inst] == 2) add_mux_rc(in_mux_rcs, ur_py[du], uc_py[du]);
                                     upd_bbox(ur_py[du], uc_py[du]);
                                 }
                             }
@@ -4606,8 +5029,11 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                             if (pr.lbl == "D" || !pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
                             int32_t du = net_drv_unit.count(pr.net) ? net_drv_unit[pr.net] : -1;
                             if (du >= 0 && du != u && pl_pin_req.count({ro, pr.lbl})) {
-                                double b_i = pl_pin_req[{ro, pr.lbl}] - (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36) - 0.34 - get_cong_ex(ro, pr.lbl);
-                                in_terms.push_back({ur_py[du], uc_py[du], net_slope.count(pr.net) ? net_slope[pr.net] : 0.041, b_i});
+                                double sc = pl_pin_scale[{ro, pr.lbl}];
+                                double ad = pl_pin_arr_drv[{ro, pr.lbl}];
+                                double b_i = sc * (pl_pin_req[{ro, pr.lbl}] - ad - 0.34 - get_cong_ex(ro, pr.lbl));
+                                in_terms.push_back({ur_py[du], uc_py[du], sc * (net_slope.count(pr.net) ? net_slope[pr.net] : 0.041), b_i});
+                                if (net_drv.count(pr.net) && inst_type[net_drv[pr.net].inst] == 2) add_mux_rc(in_mux_rcs, ur_py[du], uc_py[du]);
                                 upd_bbox(ur_py[du], uc_py[du]);
                             }
                         }
@@ -4618,13 +5044,15 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     for (const auto& opr : inst_out_pins[ro]) {
                         if (!opr.net || check_const(opr.net) || clock_nets.count(opr.net) || false_nets.count(opr.net)) continue;
                         double s_q = net_slope.count(opr.net) ? net_slope[opr.net] : 0.041;
-                        double arr_q = pl_drv_arr.count(opr.net) ? pl_drv_arr[opr.net] : 0.36;
                         if (auto sit = net_sinks_inst.find(opr.net); sit != net_sinks_inst.end()) {
                             for (const auto& snk : sit->second) {
                                 int32_t su = inst_to_unit.count(snk.inst) ? inst_to_unit[snk.inst] : -1;
-                                if (su >= 0 && su != u && pl_pin_req.count({snk.inst, snk.lbl})) {
-                                    double b_o = pl_pin_req[{snk.inst, snk.lbl}] - arr_q - 0.34 - get_cong_ex(snk.inst, snk.lbl);
-                                    out_terms.push_back({ur_py[su], uc_py[su], s_q, b_o});
+                                PinKey spk{snk.inst, snk.lbl};
+                                if (su >= 0 && su != u && pl_pin_req.count(spk)) {
+                                    double sc = pl_pin_scale[spk];
+                                    double arr_q = pl_pin_arr_drv[spk];
+                                    double b_o = sc * (pl_pin_req[spk] - arr_q - 0.34 - get_cong_ex(snk.inst, snk.lbl));
+                                    out_terms.push_back({ur_py[su], uc_py[su], sc * s_q, b_o});
                                     upd_bbox(ur_py[su], uc_py[su]);
                                 }
                             }
@@ -4635,9 +5063,6 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     mid_c = static_cast<int>(0.5 * (c_lo_b + c_hi_b));
                     in_env = build_min_l1_env(in_terms);
                     out_env = build_min_l1_env(out_terms);
-                    cur_min_in = eval_min_l1_env(in_env, cur_r, cur_c);
-                    double cur_out = eval_min_l1_env(out_env, cur_r, cur_c);
-                    cur_w = std::min(cur_min_in, cur_out);
                 } else if (uk == 7) {
                     auto lit = lut_by_uid.find(u);
                     if (lit == lut_by_uid.end()) continue;
@@ -4647,8 +5072,11 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                         if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
                         int32_t du = net_drv_unit.count(pr.net) ? net_drv_unit[pr.net] : -1;
                         if (du >= 0 && du != u) {
-                            double a0 = (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36) + 0.34 + lut4_pin_d(pr.lbl) + get_cong_ex(lo, pr.lbl);
+                            PinKey lpk{lo, pr.lbl};
+                            double ad = pl_pin_arr_drv.count(lpk) ? pl_pin_arr_drv[lpk] : (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36);
+                            double a0 = ad + 0.34 + lut4_pin_d(pr.lbl) + get_cong_ex(lo, pr.lbl);
                             in_neg_terms.push_back({ur_py[du], uc_py[du], net_slope.count(pr.net) ? net_slope[pr.net] : 0.041, -a0});
+                            if (net_drv.count(pr.net) && inst_type[net_drv[pr.net].inst] == 2) add_mux_rc(in_mux_rcs, ur_py[du], uc_py[du]);
                             upd_bbox(ur_py[du], uc_py[du]);
                         }
                     }
@@ -4671,7 +5099,6 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     mid_c = static_cast<int>(0.5 * (c_lo_b + c_hi_b));
                     in_env = build_min_l1_env(in_neg_terms);
                     out_env = build_min_l1_env(out_terms);
-                    cur_w = eval_min_l1_env(out_env, cur_r, cur_c) + eval_min_l1_env(in_env, cur_r, cur_c);
                 } else if (uk == 5) {
                     auto mit = mux_by_uid.find(u);
                     if (mit == mux_by_uid.end()) continue;
@@ -4687,8 +5114,11 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                                 double int_d = (mo == root_o) ? mux2_pin_d(pr.lbl)
                                              : (inst_type[mo] == 2) ? (mux2_pin_d(pr.lbl) + 0.195)
                                              : (lut4_pin_d(pr.lbl) + leaf_mux_d);
-                                double a0 = (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36) + 0.34 + int_d + get_cong_ex(mo, pr.lbl);
+                                PinKey mpk{mo, pr.lbl};
+                                double ad = pl_pin_arr_drv.count(mpk) ? pl_pin_arr_drv[mpk] : (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36);
+                                double a0 = ad + 0.34 + int_d + get_cong_ex(mo, pr.lbl);
                                 in_neg_terms.push_back({ur_py[du], uc_py[du], net_slope.count(pr.net) ? net_slope[pr.net] : 0.041, -a0});
+                                if (net_drv.count(pr.net) && inst_type[net_drv[pr.net].inst] == 2) add_mux_rc(in_mux_rcs, ur_py[du], uc_py[du]);
                                 upd_bbox(ur_py[du], uc_py[du]);
                             }
                         }
@@ -4702,6 +5132,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                                 if (su >= 0 && su != u && pl_pin_req.count({snk.inst, snk.lbl})) {
                                     double b_o = pl_pin_req[{snk.inst, snk.lbl}] - 0.34 - get_cong_ex(snk.inst, snk.lbl);
                                     out_terms.push_back({ur_py[su], uc_py[su], s_f, b_o});
+                                    add_mux_rc(out_mux_rcs, ur_py[su], uc_py[su]);
                                     upd_bbox(ur_py[su], uc_py[su]);
                                 }
                             }
@@ -4712,18 +5143,23 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     mid_c = static_cast<int>(0.5 * (c_lo_b + c_hi_b));
                     in_env = build_min_l1_env(in_neg_terms);
                     out_env = build_min_l1_env(out_terms);
-                    cur_w = eval_min_l1_env(out_env, cur_r, cur_c) + eval_min_l1_env(in_env, cur_r, cur_c);
                 } else {
                     continue;
                 }
 
-                auto eval_raw = [&](int r, int c) -> std::pair<double, double> {
-                    double mi = eval_min_l1_env(in_env, r, c);
-                    double mo = eval_min_l1_env(out_env, r, c);
+                auto eval_raw = [&](int r, int c, bool is_cls3) -> std::pair<double, double> {
+                    double mi = eval_min_l1_env(in_env, r, c) - (hit_mux_rc(in_mux_rcs, r, c) ? 0.60 : 0.0);
+                    double mo = eval_min_l1_env(out_env, r, c) - (hit_mux_rc(out_mux_rcs, r, c) ? 0.60 : 0.0) - (is_cls3 ? 0.45 : 0.0);
                     return (uk == 6) ? std::pair{std::min(mi, mo), mi} : std::pair{mo + mi, 99.0};
                 };
+                auto [cw0, cmi0] = eval_raw(cur_r, cur_c, cur_cls3);
+                cur_w = cw0;
+                cur_min_in = cmi0;
+                bool cur_trapped = cur_cls3 || hit_mux_rc(in_mux_rcs, cur_r, cur_c) || hit_mux_rc(out_mux_rcs, cur_r, cur_c);
+                if (cur_trapped) { min_dist = 1; min_gain = std::min(min_gain, 0.02); }
+
                 auto eval_obj = [&](int r, int c) -> double {
-                    return eval_raw(r, c).first - 1e-5 * (std::abs(r - mid_r) + std::abs(c - mid_c));
+                    return eval_raw(r, c, false).first - 1e-5 * (std::abs(r - mid_r) + std::abs(c - mid_c));
                 };
 
                 int best_r = cur_r, best_c = cur_c;
@@ -4748,16 +5184,17 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     }
                 }
 
-                if (std::abs(best_r - cur_r) + std::abs(best_c - cur_c) < min_dist) continue;
-                if (eval_raw(best_r, best_c).first - cur_w < min_gain) continue;
+                if (!cur_cls3 && std::abs(best_r - cur_r) + std::abs(best_c - cur_c) < min_dist) continue;
+                if (eval_raw(best_r, best_c, false).first - cur_w < min_gain) continue;
 
                 int16_t cand_r = 0, cand_c = 0, cand_s = 0;
-                if (bridge.find_legal_slot(u, best_r, best_c, 6, unit_kind.data(), unit_sub.data(), unit_cs.data(), unit_c60.data(),
+                if (bridge.find_legal_slot(u, best_r, best_c, u_hf ? 8 : 6, unit_kind.data(), unit_sub.data(), unit_cs.data(), unit_c60.data(),
                                            out_r.data(), out_c.data(), &cand_r, &cand_c, &cand_s) != 1) {
                     continue;
                 }
                 if (std::abs(cand_r - cur_r) + std::abs(cand_c - cur_c) < min_dist) continue;
-                auto [hw_w, hw_min_in] = eval_raw(cand_r, cand_c);
+                bool cand_cls3 = (cand_s >= 6 && (uk == 5 || uk == 6 || uk == 7));
+                auto [hw_w, hw_min_in] = eval_raw(cand_r, cand_c, cand_cls3);
                 if (uk == 6 && hw_min_in < std::min(1.00, cur_min_in - 0.05)) continue;
                 if (hw_w < cur_w + min_gain) continue;
 
@@ -4773,7 +5210,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             if (sweep_moved == 0) break;
         }
 
-        // Refresh router criticalities using post-placement geometry slacks
+        // Refresh router criticalities using post-placement geometry slacks (including half-cycle 2x sensitivity)
         compute_placed_sta();
         for (const auto& dm : dom_sta_meta) {
             double raw_dom_per = domain_periods.count(dm.dom_nt) ? domain_periods[dm.dom_nt] : 12.5;
@@ -4781,15 +5218,24 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                           : (dm.worst_slk >= std::max(1.5, 0.18 * raw_dom_per)) ? 0.45 : 0.99;
             double pl_span = std::max(3.0, std::min(9.5, dm.max_arr * 0.75));
             for (const auto& pk : dm.d_pin_order) {
-                double req_p = dm.d_pin_req.at(pk);
                 uint64_t nt_in = 0;
                 for (const auto& pr : inst_in_pins[pk.inst]) if (pr.lbl == pk.lbl) { nt_in = pr.net; break; }
                 if (!nt_in || false_nets.count(nt_in) || clock_nets.count(nt_in) || check_const(nt_in)) continue;
-                double slk_p = req_p - ((pl_drv_arr.count(nt_in) ? pl_drv_arr[nt_in] : 0.36) + pl_wire_delay(nt_in, pk.inst, pk.lbl));
+                double w_e = pl_wire_delay(nt_in, pk.inst, pk.lbl);
+                double slk_p = 1e9;
+                if (auto itr = dm.d_pin_req_r.find(pk); itr != dm.d_pin_req_r.end()) {
+                    double ad = pl_drv_arr_r.count(nt_in) ? pl_drv_arr_r[nt_in] : 0.36;
+                    slk_p = std::min(slk_p, (itr->second.half ? 2.0 : 1.0) * (itr->second.req - (ad + w_e)));
+                }
+                if (auto itf = dm.d_pin_req_f.find(pk); itf != dm.d_pin_req_f.end() && pl_drv_arr_f.count(nt_in)) {
+                    double ad = pl_drv_arr_f[nt_in];
+                    slk_p = std::min(slk_p, (itf->second.half ? 2.0 : 1.0) * (itf->second.req - (ad + w_e)));
+                }
+                if (slk_p > 1e8) continue;
                 double rel_slk = std::max(0.0, slk_p - dm.worst_slk);
                 double pl_cc = std::min(pl_cap, std::max(0.05, pl_cap * (1.0 - rel_slk / pl_span)));
                 if (pl_cap > 0.90 && slk_p < 2.20) {
-                    pl_cc = std::max(pl_cc, std::min(0.98, 0.72 + 0.12 * std::max(0.0, 2.20 - slk_p)));
+                    pl_cc = std::max(pl_cc, std::min(0.985, 0.72 + 0.12 * std::max(0.0, 2.20 - slk_p)));
                 }
                 auto [cit, cins] = pin_crit_map.emplace(pk, pl_cc);
                 if (!cins && pl_cc > cit->second) cit->second = pl_cc;
@@ -4878,6 +5324,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             uint64_t lp = rd_ptr(agg + 8 * s);
             fn_setphy(lo, lp);
             fn_setlogic(lp, lo);
+            wr_ptr(lp + 0x18ULL, lo);
             fn_setphylut(lo, lp);
             fn_addgrid(g, lo);
             alignas(8) uint8_t ibuf[64]{};
@@ -4890,7 +5337,8 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             fn_setinit_lut(lo, sbuf);
             wr_u16_mem(lp + 0x20, w16);
             wr_u8_mem(lp + 0x22, 0U);
-            wr_u8_mem(agg + 0x326 + s, 1U);
+            wr_u8_mem(agg + 0x318 + s, 1U);
+            wr_u8_mem(agg + 0x326 + s, 0U);
             fn_sp2n_lut(lo);
         };
 
@@ -4961,6 +5409,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         auto fn_setaluidx = reinterpret_cast<void (*)(uint64_t, int)>(gw_req("?setAluIdx@Alu@NETLIST@@QEAAXH@Z"));
         std::vector<uint64_t> alu_head_ptrs;
         std::vector<int32_t> alu_head_cin_modes;
+        std::vector<int32_t> alu_c_vcc_sinks;
         alu_head_ptrs.reserve(alu_chain_records.size());
         alu_head_cin_modes.reserve(alu_chain_records.size());
 
@@ -4979,13 +5428,15 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 uint64_t agg_w = rd_ptr(gw + 0x70);
                 uint64_t pl_w5 = rd_ptr(agg_w + 8 * 5);
                 wr_u8_mem(agg_w + 0x318 + 5, 1U);
-                wr_u8_mem(agg_w + 0x326 + 5, 1U);
+                wr_u8_mem(agg_w + 0x326 + 5, 0U);
                 wr_u16_mem(pl_w5 + 0x20, 0x30CCU);
                 wr_u8_mem(pl_w5 + 0x22, 2U);
                 int32_t b5_id = bridge.coord_to_id(ra, cw, 21);
+                int32_t c5_id = bridge.coord_to_id(ra, cw, 22);
                 int32_t d5_id = bridge.coord_to_id(ra, cw, 23);
                 cin_extra_sinks[rec.cin_fab_nt].push_back(b5_id);
                 cin_extra_sinks[rec.cin_fab_nt].push_back(d5_id);
+                if (c5_id >= 0) alu_c_vcc_sinks.push_back(c5_id);
                 double c_cin = conn_crit_of(rec.cin_fab_nt, rec.chain[0], "CIN");
                 sink_nid_crit[{rec.cin_fab_nt, b5_id}] = std::max(sink_nid_crit[{rec.cin_fab_nt, b5_id}], c_cin);
                 sink_nid_crit[{rec.cin_fab_nt, d5_id}] = std::max(sink_nid_crit[{rec.cin_fab_nt, d5_id}], c_cin);
@@ -5011,27 +5462,27 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 fn_setphy(ao, pa_alu);
                 fn_setlogic(pa_alu, ao);
                 fn_setphyalu(ao, pa_alu);
-                fn_setaluidx(ao, static_cast<int>(i + 1));
+                if (rd_u32_mem(ao + 0x120ULL) == 0) fn_setaluidx(ao, static_cast<int>(i + 1));
                 wr_ptr(pa_alu + 0x20, ao);
                 fn_addgrid(ga, ao);
-                uint64_t cls_grp = rd_ptr(agg_a + 0x360 + 8 * (sa / 2));
-                if (cls_grp) {
-                    wr_i16_mem(cls_grp + 6, 10);
-                    wr_i16_mem(cls_grp + 6 + 2 * (16 + (sa & 1)), 10);
-                }
+                if (fn_addinslist) fn_addinslist(ga, pa_alu);
                 wr_u8_mem(agg_a + 0x318 + sa, 1U);
                 fn_sp2n_alu(ao);
+                int32_t alu_c_id = bridge.coord_to_id(ra, ca, static_cast<int16_t>(4 * sa + 2));
+                if (alu_c_id >= 0) alu_c_vcc_sinks.push_back(alu_c_id);
 
                 uint64_t ro = rec.paired_regs[k];
                 if (ro) {
                     uint64_t pa_reg = rd_ptr(agg_a + 0xa0 + 8 * sa);
                     fn_setphy(ro, pa_reg);
                     fn_setlogic(pa_reg, ro);
+                    wr_ptr(pa_reg + 0x40ULL, ro);
                     fn_setphyreg(ro, pa_reg);
                     fn_addgrid(ga, ro);
+                    if (fn_addinslist) fn_addinslist(ga, pa_reg);
                     wr_u8_mem(agg_a + 0x318 + sa, 1U);
+                    wr_u8_mem(agg_a + 0x326 + sa, 1U);
                     fn_sp2n_reg(ro);
-                    if (reg_clk_inv[ro] && cls_grp) wr_i16_mem(cls_grp, 0);
                     uint64_t s_nt = alu_sum[ao];
                     int32_t f_id = bridge.coord_to_id(ra, ca, static_cast<int16_t>(32 + sa));
                     fixed_root_pairs.emplace_back(f_id, s_nt);
@@ -5040,7 +5491,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 for (const auto& pr : inst_out_pins[ao]) if (pr.lbl == "COUT") skip_sink_pins.insert(pr.pin);
                 if (k > 0) for (const auto& pr : inst_in_pins[ao]) if (pr.lbl == "CIN") skip_sink_pins.insert(pr.pin);
             }
-            if (head_pa_alu) {
+            if (head_pa_alu && !rec.cin_fab_nt) {
                 alu_head_ptrs.push_back(head_pa_alu);
                 alu_head_cin_modes.push_back(head_cin_mode);
             }
@@ -5052,10 +5503,12 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 uint64_t agg_ex = rd_ptr(g_ex + 0x70);
                 uint64_t pl_ex = rd_ptr(agg_ex + 8 * s_ex);
                 wr_u8_mem(agg_ex + 0x318 + s_ex, 1U);
-                wr_u8_mem(agg_ex + 0x326 + s_ex, 1U);
+                wr_u8_mem(agg_ex + 0x326 + s_ex, 0U);
                 wr_u16_mem(pl_ex + 0x20, 0x0000U);
                 wr_u8_mem(pl_ex + 0x22, 2U);
                 int32_t ex_id = bridge.coord_to_id(ra, c_ex, static_cast<int16_t>(32 + s_ex));
+                int32_t ex_c_id = bridge.coord_to_id(ra, c_ex, static_cast<int16_t>(4 * s_ex + 2));
+                if (ex_c_id >= 0) alu_c_vcc_sinks.push_back(ex_c_id);
                 cout_src_nodes[rec.cout_fab_nt].push_back(ex_id);
                 cout_p2r_items.push_back({rec.cout_fab_nt, bridge.id_to_ptr(ex_id)});
             }
@@ -5071,14 +5524,12 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             uint64_t rp_reg = rd_ptr(agg + 0xa0 + 8 * sl);
             fn_setphy(lf.ro, rp_reg);
             fn_setlogic(rp_reg, lf.ro);
+            wr_ptr(rp_reg + 0x40ULL, lf.ro);
             fn_setphyreg(lf.ro, rp_reg);
             fn_addgrid(g, lf.ro);
             wr_u8_mem(agg + 0x318 + sl, 1U);
+            wr_u8_mem(agg + 0x326 + sl, 1U);
             fn_sp2n_reg(lf.ro);
-            if (reg_clk_inv[lf.ro]) {
-                uint64_t cls_grp = rd_ptr(agg + 0x360 + 8 * (sl / 2));
-                if (cls_grp) wr_i16_mem(cls_grp, 0);
-            }
             int32_t f_id = bridge.coord_to_id(rl, cl, static_cast<int16_t>(32 + sl));
             fixed_root_pairs.emplace_back(f_id, lf.f_nt);
             internal_only_nets.insert(lf.f_nt);
@@ -5098,6 +5549,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             uint16_t pass_w16 = (d_ck == 2) ? 0xFFFFU : ((d_ck == 1) ? 0x0000U : 0xFF00U);
             fn_setphy(ro, rp_reg);
             fn_setlogic(rp_reg, ro);
+            wr_ptr(rp_reg + 0x40ULL, ro);
             fn_setphyreg(ro, rp_reg);
             fn_addgrid(g, ro);
             wr_u8_mem(agg + 0x318 + sr, 1U);
@@ -5109,10 +5561,6 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 if (d_pin) skip_sink_pins.insert(d_pin);
                 int32_t f_id = bridge.coord_to_id(rr, cr, static_cast<int16_t>(32 + sr));
                 if (f_id >= 0) fixed_root_pairs.emplace_back(f_id, d_nt);
-            }
-            if (reg_clk_inv[ro]) {
-                uint64_t cls_grp = rd_ptr(agg + 0x360 + 8 * (sr / 2));
-                if (cls_grp) wr_i16_mem(cls_grp, 0);
             }
         }
 
@@ -5315,6 +5763,28 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                         all_routed_pins.push_back(pr.pin);
                         continue;
                     }
+                    // GW5AST-138 hardware CFU LSR0..2 (127..129) and CE0..2 (130..132) default to VCC (277)
+                    // when unrouted, and gowin.dll generateFusemap programs the CLS LSR polarity fuse so an
+                    // unrouted LSR stays inactive when SET/RESET/CLEAR/PRESET is tied to its inactive const.
+                    // Routing VSS (278) onto LSR overrides that unrouted high and asserts SET/RESET on silicon.
+                    if ((t == 50 || t == 70) && !is_out) {
+                        int c_val = check_const(pr.net);
+                        if (c_val != 0) {
+                            bool pin_inv = (pr.pin && fn_has_inv_pin(pr.pin));
+                            bool is_lsr = (pr.lbl == "RESET" || pr.lbl == "CLEAR" || pr.lbl == "SET" || pr.lbl == "PRESET" || pr.lbl == "LSR");
+                            bool is_ce  = (pr.lbl == "CE" || (t == 70 && pr.lbl == "GE"));
+                            if (is_lsr && c_val == (pin_inv ? 2 : 1)) {
+                                pin_inv_counts["reg_const_lsr_exempt"]++;
+                                all_routed_pins.push_back(pr.pin);
+                                continue;
+                            }
+                            if (is_ce && c_val == (pin_inv ? 1 : 2)) {
+                                pin_inv_counts["reg_const_ce_exempt"]++;
+                                all_routed_pins.push_back(pr.pin);
+                                continue;
+                            }
+                        }
+                    }
                     if (t == 106 && is_out && pr.lbl == "COUT") {
                         pin_inv_counts["alu_dedicated_cout_exempt"]++;
                         all_routed_pins.push_back(pr.pin);
@@ -5383,7 +5853,18 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 bool has_sinks = !snk_list.empty();
                 int ck_val = check_const(qm.nt);
                 const std::string& inm = inst_name[qm.o];
-                const auto& params = inst_defparams.count(inm) ? inst_defparams[inm] : EMPTY_PARAMS;
+                auto lookup_params = [&]() -> const std::unordered_map<std::string, std::string>& {
+                    if (auto pit = inst_defparams.find(inm); pit != inst_defparams.end()) return pit->second;
+                    for (const char* pfx : {"gowin_add_SDPB_", "gowin_add_SDPX9B_"}) {
+                        size_t pos = inm.find(pfx);
+                        if (pos != std::string::npos) {
+                            std::string base_nm = inm.substr(0, pos) + inm.substr(pos + std::strlen(pfx));
+                            if (auto pit2 = inst_defparams.find(base_nm); pit2 != inst_defparams.end()) return pit2->second;
+                        }
+                    }
+                    return EMPTY_PARAMS;
+                };
+                const auto& params = lookup_params();
                 const auto& ubits = unread_do_bits_by_inst.count(qm.o) ? unread_do_bits_by_inst[qm.o] : EMPTY_UBITS;
 
                 std::string matched_cat, matched_rule;
@@ -5400,6 +5881,22 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                         matched_cat = "const_tied_disabled_mode_exempt";
                         matched_rule = dres->first;
                         matched_ev = std::move(dres->second);
+                    } else if (qm.t == 5 && parse_bracketed_index(qm.lbl, "DI", b_idx)) {
+                        // -convert_sdp32_36_to_sdp16_18 splits 32-bit SDPB (sub=199) -> 16-bit and
+                        // 36-bit SDPX9B (sub=200) -> 18-bit inside Vlgreader, creating gowin_add_SDPB_* /
+                        // gowin_add_SDPX9B_* instances whose upper DI[16..31] / DI[18..35] pins are tied to GND.
+                        const bool is_split_sdpb = (qm.sb == 199 && (
+                            (b_idx >= 16 && (inm.find("gowin_add_SDPB_") != std::string::npos || (params.count("BIT_WIDTH_0") && params.at("BIT_WIDTH_0") == "32"))) ||
+                            (inm.find("gowin_add_SDPB_") != std::string::npos && ubits.count(b_idx))));
+                        const bool is_split_sdpx9b = (qm.sb == 200 && (
+                            (b_idx >= 18 && (inm.find("gowin_add_SDPX9B_") != std::string::npos || (params.count("BIT_WIDTH_0") && params.at("BIT_WIDTH_0") == "36"))) ||
+                            (inm.find("gowin_add_SDPX9B_") != std::string::npos && ubits.count(b_idx))));
+                        if (is_split_sdpb || is_split_sdpx9b) {
+                            matched_cat = "const_tied_disabled_mode_exempt";
+                            matched_rule = is_split_sdpb ? "SDPB_CONVERTED_16BIT_UPPER_DI_GND" : "SDPX9B_CONVERTED_18BIT_UPPER_DI_GND";
+                            matched_ev["bit"] = b_idx;
+                            matched_ev["eff_bit_width"] = is_split_sdpb ? 16 : 18;
+                        }
                     }
                 }
                 if (matched_cat.empty() && qm.t == 4 && !qm.is_out && (qm.lbl == "CLK[0]" || qm.lbl == "CLK[1]") && dsp_all_clks_explicitly_bypassed(qm.sb, params, &bcnt)) {
@@ -5668,6 +6165,120 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             }
         }
 
+        // GW5AST-138 hardware BSRAM sites are physically dual-port (DPB/DPX9B) tiles whose Port A
+        // write-enable WREA=(rb,cb,128) and Port B write-enable WREB=(rb,cb+1,128) default to HIGH
+        // when left unrouted. SDPB (sub=199) and SDPX9B (sub=200) omit WREA/WREB from getAllInPins(),
+        // so without tying WREA=VCC and WREB=GND, Port B stays stuck in write mode and DO reads 0.
+        // Similarly, read-only pROM/pROMX9 instances omit WRE and require WREA=(rb,cb,128)=GND.
+        std::vector<int32_t> bsram_standalone_vcc_sinks;
+        std::vector<int32_t> bsram_standalone_gnd_sinks;
+        if (!bsram_objs.empty()) {
+            uint64_t vcc_nt_ptr = 0, gnd_nt_ptr = 0;
+            for (uint64_t nt : all_candidate_nets) {
+                int ck = check_const(nt);
+                if (ck == 2 && !vcc_nt_ptr) vcc_nt_ptr = nt;
+                if (ck == 1 && !gnd_nt_ptr) gnd_nt_ptr = nt;
+            }
+            auto push_vcc_sink = [&](int32_t nid) {
+                if (nid < 0) return;
+                if (vcc_nt_ptr) {
+                    internal_only_nets.erase(vcc_nt_ptr);
+                    raw_sinks[vcc_nt_ptr].push_back(nid);
+                } else {
+                    bsram_standalone_vcc_sinks.push_back(nid);
+                }
+            };
+            auto push_gnd_sink = [&](int32_t nid) {
+                if (nid < 0) return;
+                if (gnd_nt_ptr) {
+                    internal_only_nets.erase(gnd_nt_ptr);
+                    raw_sinks[gnd_nt_ptr].push_back(nid);
+                } else {
+                    bsram_standalone_gnd_sinks.push_back(nid);
+                }
+            };
+            for (size_t i = 0; i < bsram_objs.size(); ++i) {
+                uint64_t bo = bsram_objs[i];
+                int sb = inst_sub[bo];
+                int16_t rb = out_r[bsram_uids[i]], cb = out_c[bsram_uids[i]];
+                bool has_wre = false, has_ce = false;
+                for (const auto& pr : inst_in_pins[bo]) {
+                    if (pr.lbl == "WRE" || pr.lbl == "WREA" || pr.lbl == "WREB") has_wre = true;
+                    if (pr.lbl == "CE") has_ce = true;
+                }
+                if (sb == 199 || sb == 200) {
+                    int32_t wrea_id = bridge.coord_to_id(rb, cb, 128);
+                    int32_t wreb_id = bridge.coord_to_id(rb, static_cast<int16_t>(cb + 1), 128);
+                    if (wrea_id < 0 || wreb_id < 0) {
+                        throw std::runtime_error("Missing BSRAM WREA/WREB RRG node at (" + std::to_string(rb) + ","
+                                                 + std::to_string(cb) + ") for '" + inst_name[bo] + "'");
+                    }
+                    push_vcc_sink(wrea_id);
+                    push_gnd_sink(wreb_id);
+                } else if (!has_wre && has_ce) {
+                    int32_t wrea_id = bridge.coord_to_id(rb, cb, 128);
+                    if (wrea_id >= 0) push_gnd_sink(wrea_id);
+                }
+            }
+        }
+
+        // GW5AST-138 hardware DQS blocks map their fabric control pins (RDIR/WDIR/RCLKSEL/
+        // RLOADN/WLOADN/RMOVE/WMOVE/READ/etc.) to a dedicated fabric pin tile (dr, dc)
+        // where PCLK=(dr,dc,124) resides. Four hidden DQS control inputs at wire indices
+        // {3, 7, 29, 30} [D0, D1, B7, C7] are omitted from Clksrc::getAllInPins() and float
+        // HIGH when left unrouted, corrupting DQS read-eye/phase control on silicon. Tie any
+        // unmapped pins among {3, 7, 29, 30} to GND matching Official gowin.dll PlaceRoute.
+        if (!dqs_objs.empty()) {
+            uint64_t gnd_nt_ptr = 0;
+            for (uint64_t nt : all_candidate_nets) {
+                if (check_const(nt) == 1) { gnd_nt_ptr = nt; break; }
+            }
+            for (uint64_t dqs_o : dqs_objs) {
+                uint64_t pclk_nd = 0;
+                std::unordered_set<int32_t> dqs_used_nids;
+                for (const auto& pr : inst_in_pins[dqs_o]) {
+                    uint64_t nd = rd_ptr(pr.pin + 0x18);
+                    if (nd) {
+                        int32_t pid = bridge.coord_to_id(rd_i16_mem(nd), rd_i16_mem(nd + 2), rd_i16_mem(nd + 4));
+                        if (pid >= 0) dqs_used_nids.insert(pid);
+                        if (!pclk_nd && (pr.lbl == "PCLK" || pr.lbl == "RESET")) pclk_nd = nd;
+                    }
+                }
+                if (!pclk_nd) continue;
+                int16_t dr = rd_i16_mem(pclk_nd), dc = rd_i16_mem(pclk_nd + 2);
+                for (int16_t dw : {int16_t(3), int16_t(7), int16_t(29), int16_t(30)}) {
+                    int32_t nid = bridge.coord_to_id(dr, dc, dw);
+                    if (nid < 0 || dqs_used_nids.count(nid)) continue;
+                    if (gnd_nt_ptr) {
+                        internal_only_nets.erase(gnd_nt_ptr);
+                        raw_sinks[gnd_nt_ptr].push_back(nid);
+                    } else {
+                        bsram_standalone_gnd_sinks.push_back(nid);
+                    }
+                }
+            }
+        }
+
+        // GW5AST-138 ALU cells (all 6 slots in an ALU column), fabric carry-in injectors
+        // (West LUT5 pl_w5, INIT=0x30CC), and carry-out extractors (pl_ex, INIT=0x0000)
+        // omit their hardware C input pin (w = 4*sl + 2) from Alu::getAllInPins() and require
+        // C tied to VCC (277) matching Official gowin.dll PlaceRoute; leaving C unrouted
+        // floats LOW on silicon and corrupts every ALU carry chain / adder result.
+        if (!alu_c_vcc_sinks.empty()) {
+            uint64_t vcc_nt_ptr = 0;
+            for (uint64_t nt : all_candidate_nets) {
+                if (check_const(nt) == 2) { vcc_nt_ptr = nt; break; }
+            }
+            for (int32_t nid : alu_c_vcc_sinks) {
+                if (vcc_nt_ptr) {
+                    internal_only_nets.erase(vcc_nt_ptr);
+                    raw_sinks[vcc_nt_ptr].push_back(nid);
+                } else {
+                    bsram_standalone_vcc_sinks.push_back(nid);
+                }
+            }
+        }
+
         for (uint64_t nt : all_candidate_nets) {
             if (internal_only_nets.count(nt)) continue;
             int ck = check_const(nt);
@@ -5728,6 +6339,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 r_snk_offsets.push_back(static_cast<int32_t>(r_snk_ids.size()));
             }
         }
+        for (int32_t sk : bsram_standalone_vcc_sinks) pll_standalone_vcc_sinks.push_back(sk);
         if (!pll_standalone_vcc_sinks.empty()) {
             auto psinks = sort_dedup_ids(std::move(pll_standalone_vcc_sinks));
             for (int32_t sk : psinks) {
@@ -5739,6 +6351,46 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 r_snk_crit.push_back(0.05f);
                 r_snk_offsets.push_back(static_cast<int32_t>(r_snk_ids.size()));
             }
+        }
+        if (!bsram_standalone_gnd_sinks.empty()) {
+            auto gsinks = sort_dedup_ids(std::move(bsram_standalone_gnd_sinks));
+            for (int32_t sk : gsinks) {
+                r_net_ptrs.push_back(0);
+                r_net_flags.push_back(2);
+                r_net_crit.push_back(0.05f);
+                r_src_offsets.push_back(static_cast<int32_t>(r_src_ids.size()));
+                r_snk_ids.push_back(sk);
+                r_snk_crit.push_back(0.05f);
+                r_snk_offsets.push_back(static_cast<int32_t>(r_snk_ids.size()));
+            }
+        }
+        if (!oser_dqsw270_enables.empty()) {
+            for (const auto& oe : oser_dqsw270_enables) {
+                uint64_t g_adj = fn_getgrid(chip, oe.r, oe.c_adj);
+                uint64_t agg_adj = g_adj ? rd_ptr(g_adj + 0x70ULL) : 0ULL;
+                uint64_t lp7 = agg_adj ? rd_ptr(agg_adj + 8ULL * 7ULL) : 0ULL;
+                if (lp7) {
+                    wr_u16_mem(lp7 + 0x20ULL, 0x5555U);
+                    wr_u8_mem(lp7 + 0x22ULL, 6U);
+                    wr_u8_mem(agg_adj + 0x318ULL + 7ULL, 1U);
+                    wr_u8_mem(agg_adj + 0x326ULL + 7ULL, 0U);
+                }
+                int32_t src_id = bridge.coord_to_id(oe.r, oe.c_adj, 39);
+                int32_t snk_id = bridge.coord_to_id(oe.r, oe.c, 132);
+                if (src_id >= 0 && snk_id >= 0) {
+                    r_net_ptrs.push_back(0);
+                    r_net_flags.push_back(0);
+                    r_net_crit.push_back(0.05f);
+                    r_src_ids.push_back(src_id);
+                    r_src_offsets.push_back(static_cast<int32_t>(r_src_ids.size()));
+                    r_snk_ids.push_back(snk_id);
+                    r_snk_crit.push_back(0.05f);
+                    r_snk_offsets.push_back(static_cast<int32_t>(r_snk_ids.size()));
+                }
+            }
+            std::fprintf(stdout, "[ownpr] Configured %zu OSER8_MEM(DQSW270) constant-HIGH LUT7 -> w=132 route(s)\n",
+                         oser_dqsw270_enables.size());
+            std::fflush(stdout);
         }
 
         if (!unexplained_empty_rrg_pins.empty()) {
@@ -5811,6 +6463,32 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         if (r_src_ids.empty()) r_src_ids.push_back(0);
         if (r_snk_ids.empty()) { r_snk_ids.push_back(0); r_snk_crit.push_back(0.0f); }
 
+        if (bridge.set_hclk_slots) {
+            std::vector<int32_t> hclk_nids;
+            std::vector<uint8_t> hclk_ranks;
+            static constexpr int kHclkBaseSlots[3] = {0x5C, 0x60, 0x8F};
+            for (int16_t hi = 0; hi < 6; ++hi) {
+                uint64_t h5 = fn_get_hclk5(chip, hi);
+                if (!h5) continue;
+                for (int bs : kHclkBaseSlots) {
+                    for (int s = 0; s < 4; ++s) {
+                        uint64_t nd = rd_ptr(h5 + 0xB8ULL + static_cast<uint64_t>(bs + s) * 8ULL);
+                        if (!nd) continue;
+                        int32_t nid = bridge.ptr_to_id(nd);
+                        if (nid >= 0) {
+                            hclk_nids.push_back(nid);
+                            hclk_ranks.push_back(static_cast<uint8_t>(1 + s));
+                        }
+                    }
+                }
+            }
+            bridge.set_hclk_slots(
+                hclk_nids.empty() ? nullptr : hclk_nids.data(),
+                hclk_ranks.empty() ? nullptr : hclk_ranks.data(),
+                static_cast<int32_t>(hclk_nids.size())
+            );
+        }
+
         int32_t blk_dummy = 0, out_iters = 0, out_overused = 0;
         double t_rt0 = perf_counter();
         int32_t num_route_records = bridge.route_design(
@@ -5849,6 +6527,74 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         std::fprintf(stdout, "[ownpr] Routing converged in %d iterations (%.2fs): %d physical RRG nodes installed, 0 overused\n",
                      out_iters, t_route_sec, num_route_records);
         std::fflush(stdout);
+
+        // GW5AST-138 CFU slice DI-select fuse: when a Reg/Dl at (rr, cc, sl) receives its D
+        // input via the direct bypass pin DI[sl] (w = 133 + sl) instead of the co-located
+        // LUT/ALU F[sl] output, Official gowin.dll sets cls_grp[sl/2] + (0x1C + 2*(sl&1)) = 1.
+        // Guard against MUX2 S0 signals that share w = 133,135,137,139 by verifying di_nt == d_nt.
+        {
+            int di_sel_cnt = 0;
+            for (uint64_t o : insts) {
+                int t = inst_type[o];
+                if (t != 50 && t != 70) continue;
+                uint64_t phy = rd_ptr(o + 0x48ULL);
+                if (!phy) continue;
+                int16_t rr = rd_i16_mem(phy + 0x12ULL), cc = rd_i16_mem(phy + 0x14ULL), sl = rd_i16_mem(phy + 0x16ULL);
+                if (sl < 0 || sl >= 8) continue;
+                uint64_t g = fn_getgrid(chip, rr, cc);
+                if (!g) continue;
+                uint64_t agg = rd_ptr(g + 0x70ULL);
+                if (!agg) continue;
+                uint64_t cls_grp = rd_ptr(agg + 0x360ULL + 8ULL * static_cast<uint64_t>(sl / 2));
+                if (!cls_grp) continue;
+                if (rd_u16_mem(cls_grp + 0x1CULL + 2ULL * static_cast<uint64_t>(sl & 1)) != 0) continue;
+                int32_t di_id = bridge.coord_to_id(rr, cc, static_cast<int16_t>(133 + sl));
+                if (di_id < 0) continue;
+                uint64_t di_nd = bridge.id_to_ptr(di_id);
+                if (!di_nd || rd_ptr(di_nd + 0x18ULL) == 0) continue;
+                uint64_t di_nt = rd_ptr(di_nd + 0x20ULL);
+                uint64_t d_nt = 0;
+                for (const auto& pr : inst_in_pins[o]) {
+                    if (pr.lbl == "D") { d_nt = pr.net; break; }
+                }
+                if (d_nt && di_nt == d_nt) {
+                    wr_u16_mem(cls_grp + 0x1CULL + 2ULL * static_cast<uint64_t>(sl & 1), 1U);
+                    di_sel_cnt++;
+                }
+            }
+            if (di_sel_cnt > 0) {
+                std::fprintf(stdout, "[ownpr] Programmed %d CFU CLS DI-select fuse(s) (cls_grp +0x1C/+0x1E)\n", di_sel_cnt);
+                std::fflush(stdout);
+            }
+        }
+
+        // GW5AST-138 silicon fix: mark all unrouted (const-exempt) Reg/Dl CE/LSR control pin
+        // nodes (w = 127..132, par == NULL) with fl |= 0x08 BEFORE 0x114D3F0 runs, so 0x114D3F0
+        // does not tie them to VCC (277) and permanently reset/freeze DFFs with constant LSR=GND
+        // or CE=VCC on silicon.
+        {
+            int ctrl_prot = 0;
+            for (uint64_t o : insts) {
+                int t = inst_type[o];
+                if (t != 50 && t != 70) continue;
+                for (const auto& pr : inst_in_pins[o]) {
+                    uint64_t nd = pr.pin ? rd_ptr(pr.pin + 0x18ULL) : 0ULL;
+                    if (!nd || rd_ptr(nd + 0x18ULL) != 0) continue;
+                    int16_t w = rd_i16_mem(nd + 4ULL);
+                    if (w >= 127 && w <= 132) {
+                        uint8_t fl = rd_u8_mem(nd + 0x2AULL);
+                        if (!(fl & 0x08U)) {
+                            wr_u8_mem(nd + 0x2AULL, static_cast<uint8_t>(fl | 0x08U));
+                            ++ctrl_prot;
+                        }
+                    }
+                }
+            }
+            if (ctrl_prot > 0) {
+                std::fprintf(stdout, "[ownpr] Protected %d unrouted Reg/Dl CE/LSR control node(s) from 0x114D3F0\n", ctrl_prot);
+                std::fflush(stdout);
+            }
+        }
 
         // Export routed pin delays for optional post-STA feedback passes
         std::vector<int32_t> sq_nids;
@@ -6039,11 +6785,168 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         }
 
         // 8c. Run pure post-route state-commit passes (ZERO vendor placement, ZERO vendor routing):
+        //     - 8c-pre: GW5A/GW5AST clock-mux select tie-offs (0x101E3B0 + 0xFF0BC0/0x101EF40 + 0x1077E90)
         //     - 0x1132110: VCC/GND tie-off switchSetTable pairs (including col=90 spine tie-offs)
         //     - 0x11559C0: wire-tap / bridge RRG node flags
         //     - 0x114D0B0: CFU slice clock/control flags
         //     - 0x114AD30: switchSetTable clock/signal/IP PIP maps + net+0x6A
         //     - 0x114D3F0: GW5AST-138 PRIMARY/LW spine classification
+        if (reinterpret_cast<bool (*)(uint64_t)>(base + 0x25BF90ULL)(mem)) {
+            uint64_t chip_p = rd_ptr(pr_route + 0x20ULL);
+            uint64_t vcc_net_pr = rd_ptr(pr_route + 0x50ULL);
+            uint64_t gnd_net_pr = rd_ptr(pr_route + 0x58ULL);
+            auto fn_get_clk_info = reinterpret_cast<uint64_t (*)(uint64_t)>(base + 0x20FB90ULL);
+            auto fn_init_mux2_map = reinterpret_cast<void (*)(uint64_t)>(base + 0xFF0BC0ULL);
+            auto fn_route_gnd_pin = reinterpret_cast<bool (*)(uint64_t, uint64_t, uint16_t, uint16_t, uint16_t)>(base + 0x11ED110ULL);
+            auto fn_route_vcc_pin = reinterpret_cast<bool (*)(uint64_t, uint64_t, uint16_t, uint16_t, uint16_t)>(base + 0x11F4840ULL);
+
+            std::vector<uint64_t> clk_gnd_pins;
+            std::vector<uint64_t> clk_vcc_pins;
+            std::unordered_set<uint64_t> seen_gnd_pins;
+            std::unordered_set<uint64_t> seen_vcc_pins;
+            auto add_gnd = [&](uint64_t nd) {
+                if (nd && seen_gnd_pins.insert(nd).second) clk_gnd_pins.push_back(nd);
+            };
+            auto add_vcc = [&](uint64_t nd) {
+                if (nd && seen_vcc_pins.insert(nd).second) clk_vcc_pins.push_back(nd);
+            };
+
+            int mux4_hits = 0;
+            int mux2_hits = 0;
+            if (chip_p) {
+                // (A) 20 one-hot 4-to-1 clock spine / quadrant muxes in 0x20FB90(chip) (same tables as 0x101E3B0)
+                uint64_t clk_info = fn_get_clk_info(chip_p);
+                auto scan_mux4 = [&](uint64_t mux_ptr) {
+                    if (!mux_ptr) return;
+                    uint64_t in_nd[4]  = { rd_ptr(mux_ptr + 0x60ULL), rd_ptr(mux_ptr + 0x68ULL), rd_ptr(mux_ptr + 0x70ULL), rd_ptr(mux_ptr + 0x78ULL) };
+                    uint64_t sel_nd[4] = { rd_ptr(mux_ptr + 0x40ULL), rd_ptr(mux_ptr + 0x48ULL), rd_ptr(mux_ptr + 0x50ULL), rd_ptr(mux_ptr + 0x58ULL) };
+                    if (!sel_nd[0] || !sel_nd[1] || !sel_nd[2] || !sel_nd[3]) return;
+                    int active_k = -1;
+                    for (int k = 0; k < 4; ++k) {
+                        if (in_nd[k] && (rd_u8_mem(in_nd[k] + 0x2AULL) & 8U) != 0) {
+                            active_k = k;
+                            break;
+                        }
+                    }
+                    if (active_k < 0) return;
+                    ++mux4_hits;
+                    add_vcc(sel_nd[active_k]);
+                    for (int k = 0; k < 4; ++k) {
+                        if (k != active_k) add_gnd(sel_nd[k]);
+                    }
+                };
+                if (clk_info) {
+                    uint64_t r8 = rd_ptr(clk_info + 0x00ULL);
+                    uint64_t r9 = rd_ptr(clk_info + 0x08ULL);
+                    uint64_t r10 = rd_ptr(clk_info + 0x10ULL);
+                    if (r8)  for (int i = 0; i < 8; ++i) scan_mux4(rd_ptr(r8  + 0x8A8ULL + static_cast<uint64_t>(i) * 8ULL));
+                    if (r9)  for (int i = 0; i < 8; ++i) scan_mux4(rd_ptr(r9  + 0x8A8ULL + static_cast<uint64_t>(i) * 8ULL));
+                    if (r10) for (int i = 0; i < 4; ++i) scan_mux4(rd_ptr(r10 + 0x250ULL + static_cast<uint64_t>(i) * 8ULL));
+                }
+
+                // (B) 2-bit clock mux select table populated by 0xFF0BC0 (same logic as 0x101EF40).
+                //     0xFF0BC0 only reads [this+0x20]=chip and populates the std::map at [this+0x978].
+                auto fn_gw_new = reinterpret_cast<uint64_t (*)(size_t)>(base + 0x14950ECULL);
+                auto fn_gw_del = reinterpret_cast<void (*)(uint64_t, size_t)>(base + 0x1495128ULL);
+                alignas(16) uint8_t fake_clk_route[0x9A0]{};
+                uint64_t fake_cr_ptr = reinterpret_cast<uint64_t>(fake_clk_route);
+                wr_ptr(fake_cr_ptr + 0x20ULL, chip_p);
+                uint64_t map_head = fn_gw_new(0x40ULL);
+                if (map_head) {
+                    wr_ptr(map_head + 0x00ULL, map_head);
+                    wr_ptr(map_head + 0x08ULL, map_head);
+                    wr_ptr(map_head + 0x10ULL, map_head);
+                    wr_u8_mem(map_head + 0x18ULL, 1); // _Color = Black
+                    wr_u8_mem(map_head + 0x19ULL, 1); // _Isnil = true
+                    wr_ptr(fake_cr_ptr + 0x978ULL, map_head);
+                    wr_ptr(fake_cr_ptr + 0x980ULL, 0ULL);
+
+                    fn_init_mux2_map(fake_cr_ptr);
+                    uint64_t tree_head = rd_ptr(fake_cr_ptr + 0x978ULL);
+                    uint64_t tree_sz = rd_ptr(fake_cr_ptr + 0x980ULL);
+                    std::vector<uint64_t> all_nodes;
+                    if (tree_head && tree_sz > 0) {
+                        std::vector<uint64_t> stack;
+                        uint64_t root = rd_ptr(tree_head + 8ULL);
+                        if (root && rd_u8_mem(root + 0x19ULL) == 0) stack.push_back(root);
+                        while (!stack.empty()) {
+                            uint64_t n = stack.back();
+                            stack.pop_back();
+                            all_nodes.push_back(n);
+                            uint64_t L = rd_ptr(n + 0x00ULL);
+                            uint64_t R = rd_ptr(n + 0x10ULL);
+                            if (L && rd_u8_mem(L + 0x19ULL) == 0) stack.push_back(L);
+                            if (R && rd_u8_mem(R + 0x19ULL) == 0) stack.push_back(R);
+
+                            uint64_t out_nd = rd_ptr(n + 0x20ULL);
+                            uint64_t vb = rd_ptr(n + 0x28ULL);
+                            uint64_t ve = rd_ptr(n + 0x30ULL);
+                            if (!out_nd || !vb || ve < vb + 48ULL) continue;
+                            if ((rd_u8_mem(out_nd + 0x2AULL) & 8U) == 0) continue;
+
+                            uint64_t in1 = rd_ptr(vb + 0x08ULL);
+                            uint64_t in2 = rd_ptr(vb + 0x10ULL);
+                            uint64_t in3 = rd_ptr(vb + 0x18ULL);
+                            uint64_t sel0 = rd_ptr(vb + 0x20ULL);
+                            uint64_t sel1 = rd_ptr(vb + 0x28ULL);
+                            uint64_t src = rd_ptr(out_nd + 0x18ULL);
+                            ++mux2_hits;
+                            if (src && src == in1) {
+                                add_vcc(sel0);
+                                add_gnd(sel1);
+                            } else if (src && src == in2) {
+                                add_gnd(sel0);
+                                add_vcc(sel1);
+                            } else if (src && src == in3) {
+                                add_vcc(sel0);
+                                add_vcc(sel1);
+                            } else {
+                                add_gnd(sel0);
+                                add_gnd(sel1);
+                            }
+                        }
+                    }
+                    for (uint64_t n : all_nodes) {
+                        uint64_t vb = rd_ptr(n + 0x28ULL);
+                        uint64_t vcap = rd_ptr(n + 0x38ULL);
+                        if (vb && vcap > vb) {
+                            size_t bytes = static_cast<size_t>(vcap - vb);
+                            if (bytes < 0x1000) fn_gw_del(vb, bytes);
+                        }
+                        fn_gw_del(n, 0x40ULL);
+                    }
+                    fn_gw_del(map_head, 0x40ULL);
+                }
+            }
+
+            int gnd_ok = 0, gnd_fail = 0, vcc_ok = 0, vcc_fail = 0;
+            if (gnd_net_pr) {
+                for (uint64_t nd : clk_gnd_pins) {
+                    if (!nd || (rd_u8_mem(nd + 0x2AULL) & 8U) != 0) continue;
+                    bool ok = fn_route_gnd_pin(pr_route, gnd_net_pr,
+                                               static_cast<uint16_t>(rd_i16_mem(nd)),
+                                               static_cast<uint16_t>(rd_i16_mem(nd + 2)),
+                                               static_cast<uint16_t>(rd_i16_mem(nd + 4)));
+                    if (ok) ++gnd_ok; else ++gnd_fail;
+                }
+            }
+            if (vcc_net_pr) {
+                for (uint64_t nd : clk_vcc_pins) {
+                    if (!nd || (rd_u8_mem(nd + 0x2AULL) & 8U) != 0) continue;
+                    bool ok = fn_route_vcc_pin(pr_route, vcc_net_pr,
+                                               static_cast<uint16_t>(rd_i16_mem(nd)),
+                                               static_cast<uint16_t>(rd_i16_mem(nd + 2)),
+                                               static_cast<uint16_t>(rd_i16_mem(nd + 4)));
+                    if (ok) ++vcc_ok; else ++vcc_fail;
+                }
+            }
+            if (mux4_hits > 0 || mux2_hits > 0 || gnd_fail > 0 || vcc_fail > 0) {
+                std::fprintf(stdout, "[ownpr-clkmux] Tied GW5A clock-mux selects: mux4=%d mux2=%d | gnd=%d(fail=%d) vcc=%d(fail=%d)\n",
+                             mux4_hits, mux2_hits, gnd_ok, gnd_fail, vcc_ok, vcc_fail);
+                std::fflush(stdout);
+            }
+        }
+
         reinterpret_cast<void (*)(uint64_t)>(base + 0x1132110ULL)(pr_route);
         reinterpret_cast<void (*)(uint64_t)>(base + 0x11559C0ULL)(pr_route);
         reinterpret_cast<void (*)(uint64_t)>(base + 0x114D0B0ULL)(pr_route);
@@ -6055,6 +6958,20 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             }
         }
         reinterpret_cast<void (*)(uint64_t)>(base + 0x114D3F0ULL)(pr_route);
+
+        // Re-assert synthetic OSER8_MEM(DQSW270) constant-HIGH LUT7 configuration after
+        // 0x114D0B0/0x114D3F0 so unplaced CFU lut4 initialization cannot clear lp7.
+        for (const auto& oe : oser_dqsw270_enables) {
+            uint64_t g_adj = fn_getgrid(chip, oe.r, oe.c_adj);
+            uint64_t agg_adj = g_adj ? rd_ptr(g_adj + 0x70ULL) : 0ULL;
+            uint64_t lp7 = agg_adj ? rd_ptr(agg_adj + 8ULL * 7ULL) : 0ULL;
+            if (lp7) {
+                wr_u16_mem(lp7 + 0x20ULL, 0x5555U);
+                wr_u8_mem(lp7 + 0x22ULL, 6U);
+                wr_u8_mem(agg_adj + 0x318ULL + 7ULL, 1U);
+                wr_u8_mem(agg_adj + 0x326ULL + 7ULL, 0U);
+            }
+        }
 
         // 8d. Program Cmux_5AT static DHCEN (dqce) clock-gate fuses (st=0x5D..0x84) for all traversed
         //     CMUX bridge/top/bottom gates where no explicit user primitive is placed, enforce exact
@@ -6310,7 +7227,8 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             uint64_t exp_io = rd_ptr(rd_ptr(blk + 0x10));
             uint64_t ip = fn_get_phy(iol_o);
             bool i_ok = (fn_get_phy(io_o) == exp_io) &&
-                        (ip == fn_get_iol_164(blk) || ip == fn_get_iol_165(blk) || ip == fn_get_iol_iddr(blk) || ip == fn_get_iol_odd(blk));
+                        (ip == fn_get_iol_164(blk) || ip == fn_get_iol_165(blk) || ip == fn_get_iol_iddr(blk) || ip == fn_get_iol_odd(blk) ||
+                         (fn_get_iol_idelay && vtbl_ioblk5at && rd_ptr(blk) == vtbl_ioblk5at && ip == fn_get_iol_idelay(blk)));
             if (i_ok) ++iologic_iob_verified; else ++coloc_mismatches;
         }
         for (const auto& [dqs_o, dc] : dqs_assign) {
@@ -6496,7 +7414,7 @@ StaFeedback extract_sta_timing_feedback(std::string_view tr_text) {
                 }
                 bool has_slk = false;
                 double slk = 0.0;
-                std::string from_i, to_i;
+                std::string from_i, to_i, launch_c, latch_c;
                 size_t arr_start = blk_end, req_start = blk_end;
                 for (size_t k = i + 1; k < blk_end; ++k) {
                     std::string kl = trim(lines[k]);
@@ -6518,6 +7436,10 @@ StaFeedback extract_sta_timing_feedback(std::string_view tr_text) {
                             auto ws = split_ws(std::string_view(kl).substr(col + 1));
                             if (!ws.empty()) to_i = ws[0];
                         }
+                    } else if (starts_with(kl, "Launch Clk")) {
+                        launch_c = kl;
+                    } else if (starts_with(kl, "Latch Clk")) {
+                        latch_c = kl;
                     } else if (kl == "Data Arrival Path:") {
                         arr_start = k + 1;
                     } else if (kl == "Data Required Path:") {
@@ -6525,8 +7447,11 @@ StaFeedback extract_sta_timing_feedback(std::string_view tr_text) {
                     }
                 }
                 if (has_slk) {
+                    bool is_half_cycle = (launch_c.find("[F]") != std::string::npos && latch_c.find("[R]") != std::string::npos)
+                                      || (launch_c.find("[R]") != std::string::npos && latch_c.find("[F]") != std::string::npos);
                     if (is_setup && slk < 0.0) {
-                        double boost = std::min(0.995, 0.935 + 0.060 * std::min(1.0, -slk / 2.5));
+                        double eff_slk = is_half_cycle ? (2.0 * slk) : slk;
+                        double boost = std::min(is_half_cycle ? 0.998 : 0.995, 0.935 + 0.060 * std::min(1.0, -eff_slk / 2.5));
                         if (!from_i.empty()) fb.crit_insts[from_i] = std::max(fb.crit_insts[from_i], boost);
                         if (!to_i.empty()) fb.crit_insts[to_i] = std::max(fb.crit_insts[to_i], boost);
                         if (arr_start < blk_end) {
@@ -6604,10 +7529,30 @@ PassScore score_pnr_summary(const JsonValue& chk_d, std::string_view tr_s) {
     }
     auto lines = split_lines(tr_s);
     double wns_su = 0.0, tns_su = 0.0;
-    bool got_tbl = false, got_tns = false;
+    double worst_fmax_ratio = 1.0;
+    bool got_tbl = false, got_tns = false, got_fmax = false;
+    auto parse_mhz = [](const std::string& tok) -> double {
+        size_t lp = tok.find('(');
+        std::string num = (lp != std::string::npos) ? tok.substr(0, lp) : tok;
+        try { return std::stod(num); } catch (...) { return -1.0; }
+    };
     for (size_t i = 0; i < lines.size(); ++i) {
         std::string rt = rtrim(lines[i]);
-        if (!got_tbl && rt == "3.1.1 Setup Paths Table") {
+        if (!got_fmax && rt == "2.3 Max Frequency Summary") {
+            got_fmax = true;
+            for (size_t k = i + 1; k < lines.size(); ++k) {
+                if (starts_with(lines[k], "2.4 ") || starts_with(lines[k], "3.")) break;
+                auto flds = split_ws(lines[k]);
+                if (flds.size() >= 4 && std::all_of(flds[0].begin(), flds[0].end(), [](unsigned char c) { return std::isdigit(c); })) {
+                    double req_mhz = parse_mhz(flds[2]);
+                    double act_mhz = parse_mhz(flds[3]);
+                    if (req_mhz > 0.0 && act_mhz > 0.0) {
+                        double r = std::min(1.0, act_mhz / req_mhz);
+                        if (r < worst_fmax_ratio) worst_fmax_ratio = r;
+                    }
+                }
+            }
+        } else if (!got_tbl && rt == "3.1.1 Setup Paths Table") {
             got_tbl = true;
             for (size_t k = i + 1; k < lines.size(); ++k) {
                 if (starts_with(lines[k], "3.1.2 ") || starts_with(lines[k], "3.2 ")) break;
@@ -6628,10 +7573,13 @@ PassScore score_pnr_summary(const JsonValue& chk_d, std::string_view tr_s) {
     }
     bool core_cl = chk_d.contains("core_timing_closed") ? chk_d["core_timing_closed"].as_bool()
                  : (chk_d.contains("timing_closed") && chk_d["timing_closed"].as_bool());
+    double primary_metric = (got_fmax && worst_fmax_ratio < 1.0)
+        ? (std::round(worst_fmax_ratio * 10000.0) / 10000.0)
+        : (1.0 + std::round(wns_su * 1000.0) / 1000.0);
     return {
         core_cl ? 1 : 0,
         (hold_v == 0 && rec_v == 0 && rem_v == 0) ? 1 : 0,
-        std::round(wns_su * 1000.0) / 1000.0,
+        primary_metric,
         -setup_v,
         std::round(tns_su * 1000.0) / 1000.0
     };
@@ -6643,7 +7591,8 @@ int64_t permute_vg_luts_from_routed_delays(
     const std::map<std::string, double>& fresh_crit_pins,
     std::map<std::string, double>& acc_routed_ns,
     std::map<std::string, double>& crit_pins,
-    std::map<std::string, double>& hold_pins
+    std::map<std::string, double>& hold_pins,
+    bool crit_only = false
 ) {
     if (!file_exists(vg_path) || latest_routed_ns.empty() || fresh_crit_pins.empty()) return 0;
     std::string raw_txt = read_file_text(vg_path);
@@ -6656,39 +7605,104 @@ int64_t permute_vg_luts_from_routed_delays(
         return t;
     };
 
-    std::unordered_map<std::string, int32_t> wire_to_id;
-    std::vector<int32_t> dsu_parent;
-    auto get_wid = [&](const std::string& w) -> int32_t {
-        if (w.empty()) return -1;
-        auto [it, ins] = wire_to_id.emplace(w, static_cast<int32_t>(dsu_parent.size()));
-        if (ins) dsu_parent.push_back(it->second);
-        return it->second;
+    struct ModSpan {
+        std::string name;
+        size_t start_ln = 0;
+        size_t body_start_ln = 0;
+        size_t end_ln = 0;
     };
-    auto dsu_find = [&](int32_t x) -> int32_t {
-        if (x < 0) return -1;
-        int32_t r = x;
-        while (dsu_parent[r] != r) r = dsu_parent[r];
-        while (x != r) { int32_t p = dsu_parent[x]; dsu_parent[x] = r; x = p; }
-        return r;
-    };
-    auto dsu_unite = [&](int32_t a, int32_t b) {
-        a = dsu_find(a); b = dsu_find(b);
-        if (a >= 0 && b >= 0 && a != b) dsu_parent[b] = a;
-    };
-
-    auto parse_port_bits = [&](std::string_view raw_arg) -> std::vector<int32_t> {
-        std::string t = trim(raw_arg);
-        std::vector<int32_t> res;
-        if (t.empty()) return res;
-        if (t.front() == '{' && t.back() == '}') {
-            auto parts = split_char(std::string_view(t).substr(1, t.size() - 2), ',');
-            res.reserve(parts.size());
-            for (const auto& p : parts) res.push_back(get_wid(norm_ident(p)));
-        } else {
-            res.push_back(get_wid(norm_ident(t)));
+    std::vector<ModSpan> mod_spans;
+    {
+        bool in_mod = false;
+        ModSpan cur;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            std::string t = trim(lines[i]);
+            if (t.empty() || starts_with(t, "//") || starts_with(t, "/*")) continue;
+            if (!in_mod && starts_with(t, "module") && t.size() > 6 && std::isspace(static_cast<unsigned char>(t[6]))) {
+                size_t p = 6;
+                while (p < t.size() && std::isspace(static_cast<unsigned char>(t[p]))) ++p;
+                size_t e = p;
+                if (e < t.size() && t[e] == '\\') {
+                    ++e;
+                    while (e < t.size() && !std::isspace(static_cast<unsigned char>(t[e]))) ++e;
+                } else {
+                    while (e < t.size() && !std::isspace(static_cast<unsigned char>(t[e])) && t[e] != '(' && t[e] != ';' && t[e] != '#') ++e;
+                }
+                if (e > p) {
+                    cur = ModSpan{};
+                    cur.name = norm_ident(std::string_view(t).substr(p, e - p));
+                    cur.start_ln = i;
+                    size_t hdr_end = i;
+                    while (hdr_end < lines.size() && lines[hdr_end].find(';') == std::string::npos) ++hdr_end;
+                    cur.body_start_ln = std::min(hdr_end + 1, lines.size());
+                    in_mod = true;
+                }
+                continue;
+            }
+            if (in_mod && (t == "endmodule" || (starts_with(t, "endmodule") && (t.size() == 9 || std::isspace(static_cast<unsigned char>(t[9])) || t[9] == '/')))) {
+                cur.end_ln = i;
+                mod_spans.push_back(std::move(cur));
+                in_mod = false;
+            }
         }
-        return res;
+    }
+    if (mod_spans.empty()) return 0;
+
+    std::unordered_set<std::string> mod_set;
+    for (const auto& ms : mod_spans) mod_set.insert(ms.name);
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> submod_insts;
+    std::unordered_set<std::string> referenced_mods;
+    for (const auto& ms : mod_spans) {
+        for (size_t i = ms.body_start_ln; i < ms.end_ln; ++i) {
+            std::string lt = trim(lines[i]);
+            if (lt.empty() || starts_with(lt, "//") || starts_with(lt, "/*")) continue;
+            size_t ce = 0;
+            if (lt[0] == '\\') {
+                ++ce;
+                while (ce < lt.size() && !std::isspace(static_cast<unsigned char>(lt[ce]))) ++ce;
+            } else {
+                while (ce < lt.size() && (std::isalnum(static_cast<unsigned char>(lt[ce])) || lt[ce] == '_' || lt[ce] == '$')) ++ce;
+            }
+            if (ce > 0 && ce < lt.size() && std::isspace(static_cast<unsigned char>(lt[ce]))) {
+                std::string cmod = (lt[0] == '\\') ? lt.substr(1, ce - 1) : lt.substr(0, ce);
+                if (mod_set.count(cmod) && cmod != ms.name) {
+                    size_t k = ce;
+                    while (k < lt.size() && std::isspace(static_cast<unsigned char>(lt[k]))) ++k;
+                    size_t ie = k;
+                    if (ie < lt.size() && lt[ie] == '\\') {
+                        ++ie;
+                        while (ie < lt.size() && !std::isspace(static_cast<unsigned char>(lt[ie]))) ++ie;
+                    } else {
+                        while (ie < lt.size() && (std::isalnum(static_cast<unsigned char>(lt[ie])) || lt[ie] == '_' || lt[ie] == '$')) ++ie;
+                    }
+                    size_t po = ie;
+                    while (po < lt.size() && std::isspace(static_cast<unsigned char>(lt[po]))) ++po;
+                    if (ie > k && po < lt.size() && lt[po] == '(') {
+                        std::string cinst = (lt[k] == '\\') ? lt.substr(k + 1, ie - k - 1) : lt.substr(k, ie - k);
+                        submod_insts[ms.name].emplace_back(cinst, cmod);
+                        referenced_mods.insert(cmod);
+                    }
+                }
+            }
+        }
+    }
+
+    std::string root_mod = mod_spans.back().name;
+    for (const auto& ms : mod_spans) {
+        if (!referenced_mods.count(ms.name)) root_mod = ms.name;
+    }
+    std::unordered_map<std::string, std::vector<std::string>> mod_prefixes;
+    std::function<void(const std::string&, const std::string&, int)> walk_mod_pfx;
+    walk_mod_pfx = [&](const std::string& cur_m, const std::string& pfx, int depth) {
+        if (depth > 64) return;
+        mod_prefixes[cur_m].push_back(pfx);
+        if (auto sit = submod_insts.find(cur_m); sit != submod_insts.end()) {
+            for (const auto& [cinst, cmod] : sit->second) {
+                walk_mod_pfx(cmod, pfx.empty() ? cinst : (pfx + "/" + cinst), depth + 1);
+            }
+        }
     };
+    walk_mod_pfx(root_mod, "", 0);
 
     struct VgPort {
         std::string pin;
@@ -6701,87 +7715,14 @@ int64_t permute_vg_luts_from_routed_delays(
     struct VgCell {
         std::string type;
         std::string raw_inst;
+        std::string local_inst;
         std::string gw_inst;
         std::vector<VgPort> ports;
     };
 
-    std::vector<VgCell> cells;
-    std::unordered_set<int32_t> primary_in_wids;
-    std::unordered_map<std::string, std::pair<size_t, uint16_t>> lut_defparams;
-
     static const std::unordered_set<std::string> skip_kw = {
         "module", "endmodule", "input", "output", "inout", "wire", "reg", "assign", "defparam", "parameter", "localparam"
     };
-
-    for (size_t i = 0; i < lines.size(); ++i) {
-        std::string t = trim(lines[i]);
-        if (t.empty() || starts_with(t, "//") || starts_with(t, "/*")) continue;
-        if ((starts_with(t, "input ") || starts_with(t, "inout ")) && t.back() == ';') {
-            size_t sp = t.find(' ');
-            std::string wn = norm_ident(std::string_view(t).substr(sp + 1, t.size() - sp - 2));
-            if (!wn.empty()) primary_in_wids.insert(get_wid(wn));
-            continue;
-        }
-        if (starts_with(t, "assign ") && t.back() == ';') {
-            size_t eq = t.find('=');
-            if (eq != std::string::npos) {
-                std::string lhs = norm_ident(std::string_view(t).substr(7, eq - 7));
-                std::string rhs = norm_ident(std::string_view(t).substr(eq + 1, t.size() - eq - 2));
-                if (!lhs.empty() && !rhs.empty()) dsu_unite(get_wid(lhs), get_wid(rhs));
-            }
-            continue;
-        }
-        if (starts_with(t, "defparam ") && t.back() == ';') {
-            size_t eq = t.find('=');
-            if (eq != std::string::npos) {
-                std::string lhs = trim(std::string_view(t).substr(9, eq - 9));
-                if (ends_with(lhs, ".INIT")) {
-                    std::string inst_nm = norm_ident(std::string_view(lhs).substr(0, lhs.size() - 5));
-                    std::string rhs = trim(std::string_view(t).substr(eq + 1, t.size() - eq - 2));
-                    try {
-                        auto [_, val] = parse_verilog_literal_u64(rhs);
-                        lut_defparams[inst_nm] = {i, static_cast<uint16_t>(val & 0xFFFFU)};
-                    } catch (...) {}
-                }
-            }
-            continue;
-        }
-        if (t.back() == '(') {
-            auto ws = split_ws(std::string_view(t).substr(0, t.size() - 1));
-            if (ws.size() == 2 && !skip_kw.count(ws[0])) {
-                size_t close_i = i + 1;
-                while (close_i < lines.size() && trim(lines[close_i]) != ");") ++close_i;
-                if (close_i < lines.size()) {
-                    VgCell vc;
-                    vc.type = ws[0];
-                    vc.raw_inst = ws[1];
-                    vc.gw_inst = norm_ident(ws[1]);
-                    for (size_t pl = i + 1; pl < close_i; ++pl) {
-                        const std::string& raw_ln = lines[pl];
-                        std::string pt = trim(raw_ln);
-                        if (pt.empty() || pt.front() != '.') continue;
-                        size_t lp = pt.find('(');
-                        size_t rp = pt.rfind(')');
-                        if (lp == std::string::npos || rp == std::string::npos || rp <= lp) continue;
-                        VgPort vp;
-                        vp.pin = trim(std::string_view(pt).substr(1, lp - 1));
-                        vp.raw_arg = pt.substr(lp + 1, rp - lp - 1);
-                        vp.line_idx = pl;
-                        size_t dot_pos = raw_ln.find('.');
-                        vp.indent = (dot_pos != std::string::npos) ? raw_ln.substr(0, dot_pos) : "    ";
-                        vp.has_comma = ends_with(pt, ",");
-                        vp.bits = parse_port_bits(vp.raw_arg);
-                        vc.ports.push_back(std::move(vp));
-                    }
-                    cells.push_back(std::move(vc));
-                    i = close_i;
-                }
-            }
-        }
-    }
-
-    if (cells.empty() || lut_defparams.empty()) return 0;
-
     static const std::unordered_set<std::string> comb_types = {
         "LUT1","LUT2","LUT3","LUT4","MUX2_LUT5","MUX2_LUT6","MUX2_LUT7","MUX2_LUT8","ALU",
         "RAM16S1","RAM16S2","RAM16S4","RAM16SDP1","RAM16SDP2","RAM16SDP4","ROM16"
@@ -6801,125 +7742,6 @@ int64_t permute_vg_luts_from_routed_delays(
         if (starts_with(ct, "RAM16S") || ct == "ROM16") return pn == "AD";
         return true;
     };
-
-    std::unordered_map<int32_t, std::pair<size_t, std::string>> drivers;
-    std::unordered_map<int32_t, int> load_cnt;
-    std::unordered_set<int32_t> const_nets, ded_zero_nets;
-    for (const char* clit : {"1'b0", "1'b1", "1'bx", "1'bz", "0", "1"}) {
-        auto it = wire_to_id.find(clit);
-        if (it != wire_to_id.end()) const_nets.insert(dsu_find(it->second));
-    }
-
-    for (size_t ci = 0; ci < cells.size(); ++ci) {
-        VgCell& c = cells[ci];
-        for (auto& vp : c.ports) {
-            for (int32_t& b : vp.bits) b = dsu_find(b);
-            if (is_out_pin(c.type, vp.pin)) {
-                for (int32_t b : vp.bits) {
-                    if (b >= 0) {
-                        drivers[b] = {ci, vp.pin};
-                        if (c.type == "GND" || c.type == "VCC") const_nets.insert(b);
-                    }
-                }
-            } else {
-                for (int32_t b : vp.bits) if (b >= 0) load_cnt[b] += 1;
-            }
-        }
-    }
-    for (size_t ci = 0; ci < cells.size(); ++ci) {
-        const VgCell& c = cells[ci];
-        if (starts_with(c.type, "MUX2_LUT")) {
-            for (const auto& vp : c.ports) {
-                if ((vp.pin == "I0" || vp.pin == "I1") && !vp.bits.empty() && vp.bits[0] >= 0) ded_zero_nets.insert(vp.bits[0]);
-            }
-        } else if (c.type == "ALU") {
-            for (const auto& vp : c.ports) {
-                if (vp.pin == "CIN" && !vp.bits.empty() && vp.bits[0] >= 0) {
-                    auto dit = drivers.find(vp.bits[0]);
-                    if (dit != drivers.end() && dit->second.second == "COUT") ded_zero_nets.insert(vp.bits[0]);
-                }
-            }
-        }
-    }
-
-    std::vector<size_t> comb_idxs;
-    std::unordered_set<size_t> comb_set;
-    for (size_t ci = 0; ci < cells.size(); ++ci) {
-        if (comb_types.count(cells[ci].type)) { comb_idxs.push_back(ci); comb_set.insert(ci); }
-    }
-    if (comb_idxs.empty()) return 0;
-
-    std::unordered_map<size_t, int> in_deg;
-    std::unordered_map<size_t, std::vector<size_t>> succ;
-    for (size_t ci : comb_idxs) {
-        const VgCell& c = cells[ci];
-        std::unordered_set<size_t> preds;
-        for (const auto& vp : c.ports) {
-            if (!is_comb_in_pin(c.type, vp.pin)) continue;
-            for (int32_t b : vp.bits) {
-                if (b >= 0) {
-                    auto dit = drivers.find(b);
-                    if (dit != drivers.end() && comb_set.count(dit->second.first) && dit->second.first != ci) {
-                        preds.insert(dit->second.first);
-                    }
-                }
-            }
-        }
-        in_deg[ci] = static_cast<int>(preds.size());
-        for (size_t p : preds) succ[p].push_back(ci);
-    }
-
-    std::deque<size_t> q;
-    for (size_t ci : comb_idxs) if (in_deg[ci] == 0) q.push_back(ci);
-    std::vector<size_t> topo;
-    topo.reserve(comb_idxs.size());
-    while (!q.empty()) {
-        size_t u = q.front(); q.pop_front();
-        topo.push_back(u);
-        if (auto sit = succ.find(u); sit != succ.end()) {
-            for (size_t v : sit->second) if (--in_deg[v] == 0) q.push_back(v);
-        }
-    }
-    if (topo.size() < comb_idxs.size()) {
-        std::unordered_set<size_t> seen(topo.begin(), topo.end());
-        for (size_t ci : comb_idxs) if (!seen.count(ci)) topo.push_back(ci);
-    }
-
-    std::unordered_map<int32_t, double> net_arr;
-    for (int32_t w : primary_in_wids) {
-        int32_t r = dsu_find(w);
-        if (r >= 0) net_arr[r] = 360.0;
-    }
-    for (size_t ci = 0; ci < cells.size(); ++ci) {
-        if (comb_set.count(ci)) continue;
-        const VgCell& c = cells[ci];
-        if (c.type == "GND" || c.type == "VCC") continue;
-        bool is_bsram = (c.type.find("SDP") != std::string::npos || c.type.find("BSRAM") != std::string::npos
-                      || c.type.find("DPB") != std::string::npos || c.type.find("DPX9") != std::string::npos
-                      || c.type == "SP" || c.type == "SPX9" || starts_with(c.type, "pROM"));
-        double t_co = is_bsram ? 2150.0
-                    : ((c.type.find("MULT") != std::string::npos || c.type.find("ALU54") != std::string::npos) ? 2300.0 : 360.0);
-        for (const auto& vp : c.ports) {
-            if (is_out_pin(c.type, vp.pin)) {
-                for (int32_t b : vp.bits) if (b >= 0 && t_co > net_arr[b]) net_arr[b] = t_co;
-            }
-        }
-    }
-
-    auto wire_delay_ps = [&](const std::string& gw_inst, const std::string& pin_lbl, int32_t b) -> double {
-        if (b < 0 || const_nets.count(b) || ded_zero_nets.count(b)) return 0.0;
-        std::string pkey = gw_inst + "/" + pin_lbl;
-        auto rit = latest_routed_ns.find(pkey);
-        if (rit != latest_routed_ns.end() && rit->second > 0.0) {
-            double w_ns = rit->second;
-            if (!fresh_crit_pins.count(pkey) && !crit_pins.count(pkey)) {
-                w_ns = std::min(w_ns, 0.62);
-            }
-            return w_ns * 1000.0;
-        }
-        int fo = load_cnt[b];
-        return 480.0 + 115.0 * std::log2(1.0 + static_cast<double>(std::min(std::max(fo, 1), 256)));
-    };
     auto lut_pin_active = [](uint16_t truth, int k, int pin) -> bool {
         int n = 1 << k;
         int step = 1 << pin;
@@ -6932,201 +7754,479 @@ int64_t permute_vg_luts_from_routed_delays(
     };
     constexpr double LUT_PIN_PS[4] = {525.0, 511.0, 435.0, 265.0};
 
-    std::vector<size_t> perm_cis;
-    std::vector<uint16_t> perm_inits;
-    std::vector<uint8_t> perm_ks;
-    std::vector<uint8_t> perm_ords;
+    int64_t total_permuted = 0;
 
-    for (size_t ci : topo) {
-        VgCell& c = cells[ci];
-        if (c.type == "LUT1" || c.type == "LUT2" || c.type == "LUT3" || c.type == "LUT4") {
-            int k = c.type.back() - '0';
-            auto dpit = lut_defparams.find(c.gw_inst);
-            int p_idx[4] = {-1, -1, -1, -1};
-            int f_idx = -1;
-            for (size_t pi = 0; pi < c.ports.size(); ++pi) {
-                const std::string& pn = c.ports[pi].pin;
-                if (pn == "F") f_idx = static_cast<int>(pi);
-                else if (pn.size() == 2 && pn[0] == 'I' && pn[1] >= '0' && pn[1] <= '3') {
-                    p_idx[pn[1] - '0'] = static_cast<int>(pi);
+    for (const auto& mod : mod_spans) {
+        auto pit = mod_prefixes.find(mod.name);
+        if (pit == mod_prefixes.end() || pit->second.empty()) continue;
+        const auto& all_pfxs = pit->second;
+        std::string hier_pfx = all_pfxs[0];
+        if (all_pfxs.size() > 1) {
+            // For multi-instance submodules (e.g. RGB TMDS channels), select the most critical instance prefix
+            // so its critical LUTs can still receive fast I3 pin assignment.
+            double best_mc = -1.0;
+            for (const auto& pfx : all_pfxs) {
+                std::string pref = pfx.empty() ? std::string() : (pfx + "/");
+                for (const auto& [pk, pv] : fresh_crit_pins) {
+                    if ((pref.empty() || starts_with(pk, pref)) && pv > best_mc) { best_mc = pv; hier_pfx = pfx; }
                 }
             }
-            bool ok_ports = (f_idx >= 0 && dpit != lut_defparams.end());
-            for (int j = 0; j < k; ++j) {
-                if (p_idx[j] < 0 || c.ports[p_idx[j]].bits.size() != 1) ok_ports = false;
-            }
-            if (!ok_ports) continue;
+            if (best_mc < 0.0) continue;
+        }
 
-            uint16_t truth = dpit->second.second;
-            double at[4]{};
-            int crit_tier[4]{};
-            double crit_val[4]{};
-            bool active[4]{};
-            int n_act = 0;
-            bool has_subopt_crit = false;
-            for (int j = 0; j < k; ++j) {
-                int32_t b = c.ports[p_idx[j]].bits[0];
-                active[j] = lut_pin_active(truth, k, j);
-                std::string pkey = c.gw_inst + "/I" + std::to_string(j);
-                if (active[j]) {
-                    ++n_act;
-                    at[j] = ((b >= 0) ? net_arr[b] : 0.0) + wire_delay_ps(c.gw_inst, "I" + std::to_string(j), b);
-                    auto fit = fresh_crit_pins.find(pkey);
-                    auto ait = crit_pins.find(pkey);
-                    if (fit != fresh_crit_pins.end()) {
-                        crit_tier[j] = 2;
-                        crit_val[j] = fit->second;
-                        if (j < k - 1) has_subopt_crit = true;
-                    } else if (ait != crit_pins.end()) {
-                        crit_tier[j] = 1;
-                        crit_val[j] = ait->second;
-                    }
-                } else {
-                    at[j] = -1e9 + static_cast<double>(j);
-                    crit_tier[j] = -1;
-                }
-            }
-            double out_a = 0.0;
-            if (k >= 2 && n_act >= 2) {
-                int order[4] = {0, 1, 2, 3};
-                std::sort(order, order + k, [&](int a, int b) {
-                    if (crit_tier[a] != crit_tier[b]) return crit_tier[a] < crit_tier[b];
-                    if (std::abs(crit_val[a] - crit_val[b]) > 1e-4) return crit_val[a] < crit_val[b];
-                    if (at[a] != at[b]) return at[a] < at[b];
-                    return a < b;
-                });
-                double before = 0.0, after = 0.0;
-                bool non_id = false;
-                for (int j = 0; j < k; ++j) {
-                    if (active[j])         before = std::max(before, at[j] + LUT_PIN_PS[j]);
-                    if (active[order[j]])  after  = std::max(after, at[order[j]] + LUT_PIN_PS[j]);
-                    if (order[j] != j) non_id = true;
-                }
-                if (non_id && (has_subopt_crit || after < before - 20.0)) {
-                    std::string old_raw[4];
-                    int32_t old_b[4];
-                    for (int j = 0; j < k; ++j) {
-                        old_raw[j] = c.ports[p_idx[j]].raw_arg;
-                        old_b[j]   = c.ports[p_idx[j]].bits[0];
-                    }
-                    for (int np = 0; np < k; ++np) {
-                        VgPort& vp = c.ports[p_idx[np]];
-                        vp.raw_arg = old_raw[order[np]];
-                        vp.bits[0] = old_b[order[np]];
-                        lines[vp.line_idx] = vp.indent + ".I" + std::to_string(np) + "(" + vp.raw_arg + ")" + (vp.has_comma ? "," : "");
-                    }
-                    auto remap_pin_tbl = [&](std::map<std::string, double>& tbl) {
-                        bool has_any = false;
-                        double vals[4]{};
-                        bool pres[4]{};
-                        for (int j = 0; j < k; ++j) {
-                            std::string key = c.gw_inst + "/I" + std::to_string(j);
-                            auto it = tbl.find(key);
-                            if (it != tbl.end()) {
-                                pres[j] = true;
-                                vals[j] = it->second;
-                                tbl.erase(it);
-                                has_any = true;
-                            }
-                        }
-                        if (has_any) {
-                            for (int np = 0; np < k; ++np) {
-                                int op = order[np];
-                                if (pres[op]) tbl[c.gw_inst + "/I" + std::to_string(np)] = vals[op];
-                            }
-                        }
-                    };
-                    remap_pin_tbl(latest_routed_ns);
-                    remap_pin_tbl(acc_routed_ns);
-                    remap_pin_tbl(crit_pins);
-                    remap_pin_tbl(hold_pins);
-
-                    perm_cis.push_back(ci);
-                    perm_inits.push_back(truth);
-                    perm_ks.push_back(static_cast<uint8_t>(k));
-                    for (int np = 0; np < 4; ++np) perm_ords.push_back(static_cast<uint8_t>(np < k ? order[np] : 0));
-                    out_a = after;
-                } else {
-                    out_a = before;
-                }
+        std::unordered_map<std::string, int32_t> wire_to_id;
+        std::vector<int32_t> dsu_parent;
+        auto get_wid = [&](const std::string& w) -> int32_t {
+            if (w.empty()) return -1;
+            auto [it, ins] = wire_to_id.emplace(w, static_cast<int32_t>(dsu_parent.size()));
+            if (ins) dsu_parent.push_back(it->second);
+            return it->second;
+        };
+        auto dsu_find = [&](int32_t x) -> int32_t {
+            if (x < 0) return -1;
+            int32_t r = x;
+            while (dsu_parent[r] != r) r = dsu_parent[r];
+            while (x != r) { int32_t p = dsu_parent[x]; dsu_parent[x] = r; x = p; }
+            return r;
+        };
+        auto dsu_unite = [&](int32_t a, int32_t b) {
+            a = dsu_find(a); b = dsu_find(b);
+            if (a >= 0 && b >= 0 && a != b) dsu_parent[b] = a;
+        };
+        auto parse_port_bits = [&](std::string_view raw_arg) -> std::vector<int32_t> {
+            std::string t = trim(raw_arg);
+            std::vector<int32_t> res;
+            if (t.empty()) return res;
+            if (t.front() == '{' && t.back() == '}') {
+                auto parts = split_char(std::string_view(t).substr(1, t.size() - 2), ',');
+                res.reserve(parts.size());
+                for (const auto& p : parts) res.push_back(get_wid(norm_ident(p)));
             } else {
-                for (int j = 0; j < k; ++j) if (active[j]) out_a = std::max(out_a, at[j] + LUT_PIN_PS[j]);
+                res.push_back(get_wid(norm_ident(t)));
             }
-            if (!c.ports[f_idx].bits.empty() && c.ports[f_idx].bits[0] >= 0 && out_a > net_arr[c.ports[f_idx].bits[0]]) {
-                net_arr[c.ports[f_idx].bits[0]] = out_a;
+            return res;
+        };
+
+        std::vector<VgCell> cells;
+        std::unordered_set<int32_t> primary_in_wids;
+        std::unordered_map<std::string, std::pair<size_t, uint16_t>> lut_defparams;
+
+        for (size_t i = mod.body_start_ln; i < mod.end_ln; ++i) {
+            std::string t = trim(lines[i]);
+            if (t.empty() || starts_with(t, "//") || starts_with(t, "/*")) continue;
+            if ((starts_with(t, "input ") || starts_with(t, "inout ")) && t.back() == ';') {
+                size_t sp = t.find(' ');
+                std::string wn = norm_ident(std::string_view(t).substr(sp + 1, t.size() - sp - 2));
+                if (!wn.empty()) primary_in_wids.insert(get_wid(wn));
+                continue;
             }
-        } else if (starts_with(c.type, "MUX2_LUT")) {
-            int32_t b0 = -1, b1 = -1, bs = -1, bo = -1;
-            for (const auto& vp : c.ports) {
-                if (vp.bits.empty()) continue;
-                if (vp.pin == "I0") b0 = vp.bits[0];
-                else if (vp.pin == "I1") b1 = vp.bits[0];
-                else if (vp.pin == "S0") bs = vp.bits[0];
-                else if (vp.pin == "O")  bo = vp.bits[0];
-            }
-            double out_a = std::max({
-                ((b0 >= 0) ? net_arr[b0] : 0.0) + 195.0,
-                ((b1 >= 0) ? net_arr[b1] : 0.0) + 195.0,
-                ((bs >= 0) ? (net_arr[bs] + wire_delay_ps(c.gw_inst, "S0", bs)) : 0.0) + 227.0
-            });
-            if (bo >= 0 && out_a > net_arr[bo]) net_arr[bo] = out_a;
-        } else if (c.type == "ALU") {
-            double base_a = 0.0;
-            for (const auto& vp : c.ports) {
-                if (vp.bits.empty() || vp.bits[0] < 0) continue;
-                if (vp.pin == "CIN" || vp.pin == "I0" || vp.pin == "I1" || vp.pin == "I3") {
-                    int32_t b = vp.bits[0];
-                    base_a = std::max(base_a, net_arr[b] + wire_delay_ps(c.gw_inst, vp.pin, b) + ((vp.pin == "CIN") ? 45.0 : 300.0));
+            if (starts_with(t, "assign ") && t.back() == ';') {
+                size_t eq = t.find('=');
+                if (eq != std::string::npos) {
+                    std::string lhs = norm_ident(std::string_view(t).substr(7, eq - 7));
+                    std::string rhs = norm_ident(std::string_view(t).substr(eq + 1, t.size() - eq - 2));
+                    if (!lhs.empty() && !rhs.empty()) dsu_unite(get_wid(lhs), get_wid(rhs));
                 }
+                continue;
             }
-            for (const auto& vp : c.ports) {
-                if (vp.bits.empty() || vp.bits[0] < 0) continue;
-                if (vp.pin == "COUT" && base_a > net_arr[vp.bits[0]]) net_arr[vp.bits[0]] = base_a;
-                else if (vp.pin == "SUM" && base_a + 260.0 > net_arr[vp.bits[0]]) net_arr[vp.bits[0]] = base_a + 260.0;
-            }
-        } else if (starts_with(c.type, "RAM16") || c.type == "ROM16") {
-            std::string apin = starts_with(c.type, "RAM16SDP") ? "RAD" : "AD";
-            double out_a = starts_with(c.type, "RAM16") ? 560.0 : 0.0;
-            for (const auto& vp : c.ports) {
-                if (vp.pin == apin) {
-                    int w = static_cast<int>(vp.bits.size());
-                    for (int pos = 0; pos < w; ++pos) {
-                        int32_t b = vp.bits[pos];
-                        if (b >= 0) {
-                            std::string pl = (w == 1) ? apin : (apin + "[" + std::to_string(w - 1 - pos) + "]");
-                            out_a = std::max(out_a, net_arr[b] + wire_delay_ps(c.gw_inst, pl, b) + 520.0);
-                        }
+            if (starts_with(t, "defparam") && t.size() > 8 && std::isspace(static_cast<unsigned char>(t[8])) && t.back() == ';') {
+                size_t eq = t.find('=');
+                if (eq != std::string::npos) {
+                    std::string lhs = rtrim(std::string_view(t).substr(8, eq - 8));
+                    if (ends_with(lhs, ".INIT")) {
+                        std::string inst_nm = norm_ident(std::string_view(lhs).substr(0, lhs.size() - 5));
+                        std::string rhs = trim(std::string_view(t).substr(eq + 1, t.size() - eq - 2));
+                        try {
+                            auto [_, val] = parse_verilog_literal_u64(rhs);
+                            lut_defparams[inst_nm] = {i, static_cast<uint16_t>(val & 0xFFFFU)};
+                        } catch (...) {}
                     }
                 }
+                continue;
             }
-            for (const auto& vp : c.ports) {
-                if (vp.pin == "DO") {
-                    for (int32_t ob : vp.bits) if (ob >= 0 && out_a > net_arr[ob]) net_arr[ob] = out_a;
+            if (t.back() == '(') {
+                auto ws = split_ws(std::string_view(t).substr(0, t.size() - 1));
+                if (ws.size() == 2 && !skip_kw.count(ws[0])) {
+                    size_t close_i = i + 1;
+                    while (close_i < mod.end_ln && trim(lines[close_i]) != ");") ++close_i;
+                    if (close_i < mod.end_ln) {
+                        VgCell vc;
+                        vc.type = ws[0];
+                        vc.raw_inst = ws[1];
+                        vc.local_inst = norm_ident(ws[1]);
+                        vc.gw_inst = hier_pfx.empty() ? vc.local_inst : (hier_pfx + "/" + vc.local_inst);
+                        for (size_t pl = i + 1; pl < close_i; ++pl) {
+                            const std::string& raw_ln = lines[pl];
+                            std::string pt = trim(raw_ln);
+                            if (pt.empty() || pt.front() != '.') continue;
+                            size_t lp = pt.find('(');
+                            size_t rp = pt.rfind(')');
+                            if (lp == std::string::npos || rp == std::string::npos || rp <= lp) continue;
+                            VgPort vp;
+                            vp.pin = trim(std::string_view(pt).substr(1, lp - 1));
+                            vp.raw_arg = pt.substr(lp + 1, rp - lp - 1);
+                            vp.line_idx = pl;
+                            size_t dot_pos = raw_ln.find('.');
+                            vp.indent = (dot_pos != std::string::npos) ? raw_ln.substr(0, dot_pos) : "    ";
+                            vp.has_comma = ends_with(pt, ",");
+                            vp.bits = parse_port_bits(vp.raw_arg);
+                            vc.ports.push_back(std::move(vp));
+                        }
+                        cells.push_back(std::move(vc));
+                        i = close_i;
+                    }
                 }
             }
         }
+
+        if (cells.empty() || lut_defparams.empty()) continue;
+
+        std::unordered_map<int32_t, std::pair<size_t, std::string>> drivers;
+        std::unordered_map<int32_t, int> load_cnt;
+        std::unordered_set<int32_t> const_nets, ded_zero_nets;
+        for (const char* clit : {"1'b0", "1'b1", "1'bx", "1'bz", "0", "1"}) {
+            auto it = wire_to_id.find(clit);
+            if (it != wire_to_id.end()) const_nets.insert(dsu_find(it->second));
+        }
+
+        for (size_t ci = 0; ci < cells.size(); ++ci) {
+            VgCell& c = cells[ci];
+            for (auto& vp : c.ports) {
+                for (int32_t& b : vp.bits) b = dsu_find(b);
+                if (is_out_pin(c.type, vp.pin)) {
+                    for (int32_t b : vp.bits) {
+                        if (b >= 0) {
+                            drivers[b] = {ci, vp.pin};
+                            if (c.type == "GND" || c.type == "VCC") const_nets.insert(b);
+                        }
+                    }
+                } else {
+                    for (int32_t b : vp.bits) if (b >= 0) load_cnt[b] += 1;
+                }
+            }
+        }
+        for (size_t ci = 0; ci < cells.size(); ++ci) {
+            const VgCell& c = cells[ci];
+            if (starts_with(c.type, "MUX2_LUT")) {
+                for (const auto& vp : c.ports) {
+                    if ((vp.pin == "I0" || vp.pin == "I1") && !vp.bits.empty() && vp.bits[0] >= 0) ded_zero_nets.insert(vp.bits[0]);
+                }
+            } else if (c.type == "ALU") {
+                for (const auto& vp : c.ports) {
+                    if (vp.pin == "CIN" && !vp.bits.empty() && vp.bits[0] >= 0) {
+                        auto dit = drivers.find(vp.bits[0]);
+                        if (dit != drivers.end() && dit->second.second == "COUT") ded_zero_nets.insert(vp.bits[0]);
+                    }
+                }
+            }
+        }
+
+        std::vector<size_t> comb_idxs;
+        std::unordered_set<size_t> comb_set;
+        for (size_t ci = 0; ci < cells.size(); ++ci) {
+            if (comb_types.count(cells[ci].type)) { comb_idxs.push_back(ci); comb_set.insert(ci); }
+        }
+        if (comb_idxs.empty()) continue;
+
+        std::unordered_map<size_t, int> in_deg;
+        std::unordered_map<size_t, std::vector<size_t>> succ;
+        for (size_t ci : comb_idxs) {
+            const VgCell& c = cells[ci];
+            std::unordered_set<size_t> preds;
+            for (const auto& vp : c.ports) {
+                if (!is_comb_in_pin(c.type, vp.pin)) continue;
+                for (int32_t b : vp.bits) {
+                    if (b >= 0) {
+                        auto dit = drivers.find(b);
+                        if (dit != drivers.end() && comb_set.count(dit->second.first) && dit->second.first != ci) {
+                            preds.insert(dit->second.first);
+                        }
+                    }
+                }
+            }
+            in_deg[ci] = static_cast<int>(preds.size());
+            for (size_t p : preds) succ[p].push_back(ci);
+        }
+
+        std::deque<size_t> q;
+        for (size_t ci : comb_idxs) if (in_deg[ci] == 0) q.push_back(ci);
+        std::vector<size_t> topo;
+        topo.reserve(comb_idxs.size());
+        while (!q.empty()) {
+            size_t u = q.front(); q.pop_front();
+            topo.push_back(u);
+            if (auto sit = succ.find(u); sit != succ.end()) {
+                for (size_t v : sit->second) if (--in_deg[v] == 0) q.push_back(v);
+            }
+        }
+        if (topo.size() < comb_idxs.size()) {
+            std::unordered_set<size_t> seen(topo.begin(), topo.end());
+            for (size_t ci : comb_idxs) if (!seen.count(ci)) topo.push_back(ci);
+        }
+
+        std::unordered_map<int32_t, double> net_arr;
+        for (int32_t w : primary_in_wids) {
+            int32_t r = dsu_find(w);
+            if (r >= 0) net_arr[r] = 360.0;
+        }
+        std::unordered_set<int32_t> inv_clk_wids;
+        for (size_t ci = 0; ci < cells.size(); ++ci) {
+            const VgCell& c = cells[ci];
+            if (c.type == "INV") {
+                for (const auto& vp : c.ports) {
+                    if (vp.pin == "O" && !vp.bits.empty() && vp.bits[0] >= 0) inv_clk_wids.insert(vp.bits[0]);
+                }
+            }
+        }
+        for (size_t ci = 0; ci < cells.size(); ++ci) {
+            if (comb_set.count(ci)) continue;
+            const VgCell& c = cells[ci];
+            if (c.type == "GND" || c.type == "VCC") continue;
+            bool is_bsram = (c.type.find("SDP") != std::string::npos || c.type.find("BSRAM") != std::string::npos
+                          || c.type.find("DPB") != std::string::npos || c.type.find("DPX9") != std::string::npos
+                          || c.type == "SP" || c.type == "SPX9" || starts_with(c.type, "pROM"));
+            bool is_fall_ff = false;
+            if (starts_with(c.type, "DFF")) {
+                if (starts_with(c.type, "DFFN")) is_fall_ff = true;
+                else {
+                    for (const auto& vp : c.ports) {
+                        if (vp.pin == "CLK" && !vp.bits.empty() && inv_clk_wids.count(vp.bits[0])) { is_fall_ff = true; break; }
+                    }
+                }
+            }
+            double t_co = is_bsram ? 2150.0
+                        : ((c.type.find("MULT") != std::string::npos || c.type.find("ALU54") != std::string::npos) ? 2300.0
+                        : (is_fall_ff ? 1860.0 : 360.0));
+            for (const auto& vp : c.ports) {
+                if (is_out_pin(c.type, vp.pin)) {
+                    for (int32_t b : vp.bits) if (b >= 0 && t_co > net_arr[b]) net_arr[b] = t_co;
+                }
+            }
+        }
+
+        auto wire_delay_ps = [&](const std::string& gw_inst, const std::string& pin_lbl, int32_t b) -> double {
+            if (b < 0 || const_nets.count(b) || ded_zero_nets.count(b)) return 0.0;
+            std::string pkey = gw_inst + "/" + pin_lbl;
+            auto rit = latest_routed_ns.find(pkey);
+            if (rit != latest_routed_ns.end() && rit->second > 0.0) {
+                double w_ns = rit->second;
+                if (!fresh_crit_pins.count(pkey) && !crit_pins.count(pkey)) {
+                    w_ns = std::min(w_ns, 0.62);
+                }
+                return w_ns * 1000.0;
+            }
+            int fo = load_cnt[b];
+            return 480.0 + 115.0 * std::log2(1.0 + static_cast<double>(std::min(std::max(fo, 1), 256)));
+        };
+
+        std::vector<size_t> perm_cis;
+        std::vector<uint16_t> perm_inits;
+        std::vector<uint8_t> perm_ks;
+        std::vector<uint8_t> perm_ords;
+
+        for (size_t ci : topo) {
+            VgCell& c = cells[ci];
+            if (c.type == "LUT1" || c.type == "LUT2" || c.type == "LUT3" || c.type == "LUT4") {
+                int k = c.type.back() - '0';
+                auto dpit = lut_defparams.find(c.local_inst);
+                int p_idx[4] = {-1, -1, -1, -1};
+                int f_idx = -1;
+                for (size_t pi = 0; pi < c.ports.size(); ++pi) {
+                    const std::string& pn = c.ports[pi].pin;
+                    if (pn == "F") f_idx = static_cast<int>(pi);
+                    else if (pn.size() == 2 && pn[0] == 'I' && pn[1] >= '0' && pn[1] <= '3') {
+                        p_idx[pn[1] - '0'] = static_cast<int>(pi);
+                    }
+                }
+                bool ok_ports = (f_idx >= 0 && dpit != lut_defparams.end()
+                                 && dpit->second.first >= mod.body_start_ln && dpit->second.first < mod.end_ln);
+                for (int j = 0; j < k; ++j) {
+                    if (p_idx[j] < 0 || c.ports[p_idx[j]].bits.size() != 1) ok_ports = false;
+                }
+                if (!ok_ports) continue;
+
+                uint16_t truth = dpit->second.second;
+                double at[4]{};
+                int crit_tier[4]{};
+                double crit_val[4]{};
+                bool active[4]{};
+                int n_act = 0;
+                bool has_subopt_crit = false;
+                for (int j = 0; j < k; ++j) {
+                    int32_t b = c.ports[p_idx[j]].bits[0];
+                    active[j] = lut_pin_active(truth, k, j);
+                    std::string pkey = c.gw_inst + "/I" + std::to_string(j);
+                    if (active[j]) {
+                        ++n_act;
+                        at[j] = ((b >= 0) ? net_arr[b] : 0.0) + wire_delay_ps(c.gw_inst, "I" + std::to_string(j), b);
+                        auto fit = fresh_crit_pins.find(pkey);
+                        auto ait = crit_pins.find(pkey);
+                        if (fit != fresh_crit_pins.end()) {
+                            crit_tier[j] = 2;
+                            crit_val[j] = fit->second;
+                            if (j < k - 1) has_subopt_crit = true;
+                        } else if (ait != crit_pins.end()) {
+                            crit_tier[j] = 1;
+                            crit_val[j] = ait->second;
+                        }
+                    } else {
+                        at[j] = -1e9 + static_cast<double>(j);
+                        crit_tier[j] = -1;
+                    }
+                }
+                double out_a = 0.0;
+                if (k >= 2 && n_act >= 2) {
+                    int order[4] = {0, 1, 2, 3};
+                    std::sort(order, order + k, [&](int a, int b) {
+                        if (crit_tier[a] != crit_tier[b]) return crit_tier[a] < crit_tier[b];
+                        if (std::abs(crit_val[a] - crit_val[b]) > 1e-4) return crit_val[a] < crit_val[b];
+                        if (at[a] != at[b]) return at[a] < at[b];
+                        return a < b;
+                    });
+                    double before = 0.0, after = 0.0;
+                    bool non_id = false;
+                    for (int j = 0; j < k; ++j) {
+                        if (active[j])         before = std::max(before, at[j] + LUT_PIN_PS[j]);
+                        if (active[order[j]])  after  = std::max(after, at[order[j]] + LUT_PIN_PS[j]);
+                        if (order[j] != j) non_id = true;
+                    }
+                    bool any_crit = false;
+                    for (int j = 0; j < k; ++j) if (crit_tier[j] >= 1) any_crit = true;
+                    bool ok_perm = crit_only
+                        ? (has_subopt_crit || (any_crit && after < before - 35.0))
+                        : (has_subopt_crit || (any_crit && after < before - 25.0) || after < before - 110.0);
+                    if (non_id && ok_perm) {
+                        std::string old_raw[4];
+                        int32_t old_b[4];
+                        for (int j = 0; j < k; ++j) {
+                            old_raw[j] = c.ports[p_idx[j]].raw_arg;
+                            old_b[j]   = c.ports[p_idx[j]].bits[0];
+                        }
+                        for (int np = 0; np < k; ++np) {
+                            VgPort& vp = c.ports[p_idx[np]];
+                            vp.raw_arg = old_raw[order[np]];
+                            vp.bits[0] = old_b[order[np]];
+                            lines[vp.line_idx] = vp.indent + ".I" + std::to_string(np) + "(" + vp.raw_arg + ")" + (vp.has_comma ? "," : "");
+                        }
+                        auto remap_pin_tbl = [&](std::map<std::string, double>& tbl) {
+                            for (const auto& rpfx : all_pfxs) {
+                                std::string inst_k = rpfx.empty() ? c.local_inst : (rpfx + "/" + c.local_inst);
+                                bool has_any = false;
+                                double vals[4]{};
+                                bool pres[4]{};
+                                for (int j = 0; j < k; ++j) {
+                                    std::string key = inst_k + "/I" + std::to_string(j);
+                                    auto it = tbl.find(key);
+                                    if (it != tbl.end()) {
+                                        pres[j] = true;
+                                        vals[j] = it->second;
+                                        tbl.erase(it);
+                                        has_any = true;
+                                    }
+                                }
+                                if (has_any) {
+                                    for (int np = 0; np < k; ++np) {
+                                        int op = order[np];
+                                        if (pres[op]) tbl[inst_k + "/I" + std::to_string(np)] = vals[op];
+                                    }
+                                }
+                            }
+                        };
+                        remap_pin_tbl(latest_routed_ns);
+                        remap_pin_tbl(acc_routed_ns);
+                        remap_pin_tbl(crit_pins);
+                        remap_pin_tbl(hold_pins);
+
+                        perm_cis.push_back(ci);
+                        perm_inits.push_back(truth);
+                        perm_ks.push_back(static_cast<uint8_t>(k));
+                        for (int np = 0; np < 4; ++np) perm_ords.push_back(static_cast<uint8_t>(np < k ? order[np] : 0));
+                        out_a = after;
+                    } else {
+                        out_a = before;
+                    }
+                } else {
+                    for (int j = 0; j < k; ++j) if (active[j]) out_a = std::max(out_a, at[j] + LUT_PIN_PS[j]);
+                }
+                if (!c.ports[f_idx].bits.empty() && c.ports[f_idx].bits[0] >= 0 && out_a > net_arr[c.ports[f_idx].bits[0]]) {
+                    net_arr[c.ports[f_idx].bits[0]] = out_a;
+                }
+            } else if (starts_with(c.type, "MUX2_LUT")) {
+                int32_t b0 = -1, b1 = -1, bs = -1, bo = -1;
+                for (const auto& vp : c.ports) {
+                    if (vp.bits.empty()) continue;
+                    if (vp.pin == "I0") b0 = vp.bits[0];
+                    else if (vp.pin == "I1") b1 = vp.bits[0];
+                    else if (vp.pin == "S0") bs = vp.bits[0];
+                    else if (vp.pin == "O")  bo = vp.bits[0];
+                }
+                double out_a = std::max({
+                    ((b0 >= 0) ? net_arr[b0] : 0.0) + 195.0,
+                    ((b1 >= 0) ? net_arr[b1] : 0.0) + 195.0,
+                    ((bs >= 0) ? (net_arr[bs] + wire_delay_ps(c.gw_inst, "S0", bs)) : 0.0) + 227.0
+                });
+                if (bo >= 0 && out_a > net_arr[bo]) net_arr[bo] = out_a;
+            } else if (c.type == "ALU") {
+                double base_a = 0.0;
+                for (const auto& vp : c.ports) {
+                    if (vp.bits.empty() || vp.bits[0] < 0) continue;
+                    if (vp.pin == "CIN" || vp.pin == "I0" || vp.pin == "I1" || vp.pin == "I3") {
+                        int32_t b = vp.bits[0];
+                        base_a = std::max(base_a, net_arr[b] + wire_delay_ps(c.gw_inst, vp.pin, b) + ((vp.pin == "CIN") ? 45.0 : 300.0));
+                    }
+                }
+                for (const auto& vp : c.ports) {
+                    if (vp.bits.empty() || vp.bits[0] < 0) continue;
+                    if (vp.pin == "COUT" && base_a > net_arr[vp.bits[0]]) net_arr[vp.bits[0]] = base_a;
+                    else if (vp.pin == "SUM" && base_a + 260.0 > net_arr[vp.bits[0]]) net_arr[vp.bits[0]] = base_a + 260.0;
+                }
+            } else if (starts_with(c.type, "RAM16") || c.type == "ROM16") {
+                std::string apin = starts_with(c.type, "RAM16SDP") ? "RAD" : "AD";
+                double out_a = starts_with(c.type, "RAM16") ? 560.0 : 0.0;
+                for (const auto& vp : c.ports) {
+                    if (vp.pin == apin) {
+                        int w = static_cast<int>(vp.bits.size());
+                        for (int pos = 0; pos < w; ++pos) {
+                            int32_t b = vp.bits[pos];
+                            if (b >= 0) {
+                                std::string pl = (w == 1) ? apin : (apin + "[" + std::to_string(w - 1 - pos) + "]");
+                                out_a = std::max(out_a, net_arr[b] + wire_delay_ps(c.gw_inst, pl, b) + 520.0);
+                            }
+                        }
+                    }
+                }
+                for (const auto& vp : c.ports) {
+                    if (vp.pin == "DO") {
+                        for (int32_t ob : vp.bits) if (ob >= 0 && out_a > net_arr[ob]) net_arr[ob] = out_a;
+                    }
+                }
+            }
+        }
+
+        if (perm_cis.empty()) continue;
+
+        std::vector<uint16_t> out_inits(perm_cis.size(), 0);
+        SynAccelLib::instance().permute_lut_batch(
+            static_cast<int32_t>(perm_cis.size()), perm_inits.data(), perm_ks.data(), perm_ords.data(), out_inits.data()
+        );
+        for (size_t i = 0; i < perm_cis.size(); ++i) {
+            const VgCell& c = cells[perm_cis[i]];
+            int k = static_cast<int>(perm_ks[i]);
+            int width = 1 << k;
+            int hex_digits = (width + 3) / 4;
+            char hbuf[32];
+            std::snprintf(hbuf, sizeof(hbuf), "%d'h%0*x", width, hex_digits, static_cast<unsigned>(out_inits[i]) & ((1U << width) - 1U));
+            size_t dpln = lut_defparams.at(c.local_inst).first;
+            size_t dp_pos = lines[dpln].find("defparam");
+            std::string indent = (dp_pos != std::string::npos) ? lines[dpln].substr(0, dp_pos) : "  ";
+            lines[dpln] = indent + "defparam " + c.raw_inst + (starts_with(c.raw_inst, "\\") ? " " : "") + ".INIT = " + std::string(hbuf) + ";";
+        }
+        total_permuted += static_cast<int64_t>(perm_cis.size());
     }
 
-    if (perm_cis.empty()) return 0;
-
-    std::vector<uint16_t> out_inits(perm_cis.size(), 0);
-    SynAccelLib::instance().permute_lut_batch(
-        static_cast<int32_t>(perm_cis.size()), perm_inits.data(), perm_ks.data(), perm_ords.data(), out_inits.data()
-    );
-    for (size_t i = 0; i < perm_cis.size(); ++i) {
-        const VgCell& c = cells[perm_cis[i]];
-        int k = static_cast<int>(perm_ks[i]);
-        int width = 1 << k;
-        int hex_digits = (width + 3) / 4;
-        char hbuf[32];
-        std::snprintf(hbuf, sizeof(hbuf), "%d'h%0*x", width, hex_digits, static_cast<unsigned>(out_inits[i]) & ((1U << width) - 1U));
-        size_t dpln = lut_defparams.at(c.gw_inst).first;
-        size_t dp_pos = lines[dpln].find("defparam");
-        std::string indent = (dp_pos != std::string::npos) ? lines[dpln].substr(0, dp_pos) : "  ";
-        lines[dpln] = indent + "defparam " + c.raw_inst + (starts_with(c.raw_inst, "\\") ? " " : "") + ".INIT = " + std::string(hbuf) + ";";
-    }
+    if (total_permuted == 0) return 0;
     write_file_text(vg_path, join_strings(lines, "\n") + "\n");
-    return static_cast<int64_t>(perm_cis.size());
+    return total_permuted;
 }
 
 } // namespace
@@ -7197,6 +8297,7 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
         "-bit",
         "-tr",
         "-timing",
+        "-convert_sdp32_36_to_sdp16_18",
     };
     if (has_user_sdc || global_freq_mhz <= 0.0) {
         commands.push_back("-sdc " + posix_path(sdc));
@@ -7392,7 +8493,8 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
         }
         copy_file_overwrite(netlist, path_join(best_backup, "_best_mapped.vg"));
 
-        for (int fb_pass : {2, 3}) {
+        int max_fb_pass = 3;
+        for (int fb_pass = 2; fb_pass <= max_fb_pass; ++fb_pass) {
             double rem_now = static_cast<double>(timeout_sec) - (perf_counter() - start);
             int64_t su_vb = checked["violated_endpoints"].is_obj() ? checked["violated_endpoints"]["Setup"].as_i64() : 0;
             int64_t hd_vb = checked["violated_endpoints"].is_obj() ? checked["violated_endpoints"]["Hold"].as_i64() : 0;
@@ -7407,7 +8509,7 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
             if (acc_cp.empty() && acc_ci.empty() && acc_hp.empty() && acc_routed.empty()) break;
 
             if (physical_profile_path.empty() && su_vb > 0 && !latest_routed.empty() && !nfb.crit_pins.empty()) {
-                int64_t n_perm = permute_vg_luts_from_routed_delays(netlist, latest_routed, nfb.crit_pins, acc_routed, acc_cp, acc_hp);
+                int64_t n_perm = permute_vg_luts_from_routed_delays(netlist, latest_routed, nfb.crit_pins, acc_routed, acc_cp, acc_hp, fb_pass >= 3);
                 if (n_perm > 0) {
                     result["netlist_sha256_before"] = sha256_file(netlist);
                     result["pass" + std::to_string(fb_pass) + "_routed_lut_pin_permutations"] = n_perm;
@@ -7463,7 +8565,9 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
             }
 
             if (p_ok && score_pnr_summary(chk_cand, tr_cand) > best_score) {
-                best_score = score_pnr_summary(chk_cand, tr_cand);
+                PassScore new_sc = score_pnr_summary(chk_cand, tr_cand);
+                if (fb_pass == 3 && std::get<2>(new_sc) > std::get<2>(best_score) + 0.012) max_fb_pass = 4;
+                best_score = new_sc;
                 best_pass_idx = fb_pass;
                 checked = chk_cand;
                 last_tr = tr_cand;

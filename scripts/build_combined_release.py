@@ -230,7 +230,7 @@ def verify_zero_python_artifacts(pkg_dir: Path) -> None:
 
 
 ROOT_README_MD = """\
-# NextGowin v0.1.1 — Standalone Synthesis & Custom Place-and-Route (Windows x64)
+# NextGowin v0.1.4 — Standalone Synthesis & Custom Place-and-Route (Windows x64)
 
 **NextGowin** is a self-contained, Python-free native C++20 logic synthesis and custom place-and-route (`ownpr`) toolchain for **Gowin GW5AST-138 (`GW5AST-138C` and `GW5AST-138B`)** FPGAs on Windows x64.
 
@@ -253,7 +253,7 @@ All prebuilt binaries in `bin/` target the **Tier 1 baseline (`x86-64 + SSE2/SSE
 
 ## Quick Start (Drag-and-Drop)
 
-NextGowin does **not** bundle proprietary Gowin binaries or device databases; a local Windows installation of **Gowin V1.9.12.04 x64** is required at runtime for frontend elaboration, post-route STA, and bitstream generation.
+NextGowin does **not** bundle proprietary Gowin binaries or device databases; a local Windows installation of **[Gowin V1.9.12.04 x64](https://eda.gowinsemi.cn/Gowin_V1.9.12.04_x64_win.zip)** is required at runtime for frontend elaboration, post-route STA, and bitstream generation.
 
 1. **Configure Gowin Path**: Open `bin/gowin-path.txt` and set the single-line path to your local Gowin installation directory, for example:
    ```text

@@ -135,13 +135,16 @@ std::pair<RtlilDesign, JsonValue> insert_gowin_pads(const RtlilDesign& src_desig
     std::unordered_set<std::string> init_stack;
     walk(top, "", init_stack);
 
-    // Lower unbonded single-ended pad cells inside non-blackbox child modules whose external
-    // pad pin does not connect to any top-level port (e.g. partially bonded GPIO buses in SoC IP).
+    // Lower unbonded or internally-shared single-ended pad cells inside non-blackbox child modules
+    // whose external pad pin either does not connect to a direction-compatible top-level port or
+    // also attaches to internal sibling pins (e.g. partially bonded SoC GPIO buses, or encrypted IP
+    // internal IBUF/OBUF cells on nets that are also driven/read by top-level logic or ports).
     {
-        std::unordered_set<std::string> top_port_roots;
+        std::unordered_map<std::string, uint8_t> top_port_dir_mask; // bit0=input, bit1=output, bit2=inout
         for (const auto& [_, prow] : design.mod_ref(top).ports) {
+            uint8_t dm = (prow.direction == "input") ? 1u : (prow.direction == "output") ? 2u : 4u;
             for (SigBit b : prow.bits) {
-                if (b >= 0) top_port_roots.insert(uf_find(make_key("", b)));
+                if (b >= 0) top_port_dir_mask[uf_find(make_key("", b))] |= dm;
             }
         }
         // Count leaf/blackbox cell pin attachments per flattened net equivalence class
@@ -193,7 +196,21 @@ std::pair<RtlilDesign, JsonValue> insert_gowin_pads(const RtlilDesign& src_desig
                 size_t bonded_cnt = 0;
                 if (eb >= 0) {
                     for (const auto& p_s : inst_paths) {
-                        if (top_port_roots.count(uf_find(make_key(p_s, eb)))) ++bonded_cnt;
+                        std::string root = uf_find(make_key(p_s, eb));
+                        auto dit = top_port_dir_mask.find(root);
+                        if (dit == top_port_dir_mask.end()) continue;
+                        uint8_t dm = dit->second;
+                        bool dir_ok = false;
+                        if (cell.type == "IBUF") {
+                            dir_ok = ((dm & (1u | 4u)) != 0) && (leaf_pin_refs[root] == 1);
+                        } else if (cell.type == "OBUF") {
+                            dir_ok = ((dm & 2u) != 0) && (leaf_pin_refs[root] == 1);
+                        } else if (cell.type == "IOBUF") {
+                            dir_ok = ((dm & 4u) != 0);
+                        } else if (cell.type == "TBUF") {
+                            dir_ok = ((dm & (2u | 4u)) != 0);
+                        }
+                        if (dir_ok) ++bonded_cnt;
                     }
                 }
                 if (bonded_cnt == inst_paths.size()) continue;
@@ -447,9 +464,21 @@ std::pair<RtlilDesign, JsonValue> insert_gowin_pads(const RtlilDesign& src_desig
         RtlilCell gsr_c;
         gsr_c.hide_name = 0;
         gsr_c.type = "GSR";
+        gsr_c.attributes.set("keep", "1");
         gsr_c.port_directions.set("GSRI", "input");
         gsr_c.connections.set("GSRI", {gsr_b});
         module.cells.set("ng_gsr", std::move(gsr_c));
+    } else {
+        for (const auto& [mn, mptr] : design.modules) {
+            if (!mptr || is_module_blackbox(*mptr)) continue;
+            bool has_gsr = false;
+            for (const auto& [_, c] : mptr->cells) if (c.type == "GSR") { has_gsr = true; break; }
+            if (!has_gsr) continue;
+            RtlilModule& mm = design.mod_mut(mn);
+            for (auto [_, c] : mm.cells) {
+                if (c.type == "GSR") c.attributes.set("keep", "1");
+            }
+        }
     }
 
     JsonValue info = JsonValue::object();
@@ -847,7 +876,7 @@ std::pair<std::string, JsonValue> normalize_emitted_vg(std::string_view text) {
                             def_ptr = cm->find_ptr(key);
                         }
 
-                        if (is_zero_repeat(val) && (!def_ptr || starts_with(trim(*def_ptr), "\""))) {
+                        if (is_zero_repeat(val)) {
                             JsonValue ch = JsonValue::object();
                             ch["module"] = current_mod;
                             ch["instance"] = inst;
@@ -855,7 +884,7 @@ std::pair<std::string, JsonValue> normalize_emitted_vg(std::string_view text) {
                             ch["parameter"] = key;
                             ch["before"] = val;
                             ch["after"] = JsonValue(nullptr);
-                            ch["policy"] = "Omit empty/unset vendor string property; use native primitive default";
+                            ch["policy"] = "Omit empty/unset vendor property ({0{1'b0}}); use native primitive default";
                             changed.push_back(std::move(ch));
                             continue;
                         }
@@ -896,6 +925,33 @@ std::pair<std::string, JsonValue> normalize_emitted_vg(std::string_view text) {
                                     ch["after"] = repl;
                                     changed.push_back(std::move(ch));
                                     line = pfx + rtrim(inst_raw) + (starts_with(inst, "\\") ? " " : "") + "." + key + " = " + repl + ";";
+                                }
+                            }
+                        } else if (key != "INIT" && !starts_with(key, "INIT_RAM")) {
+                            // Gowin PnR / FuseGen compares some undocumented primitive bit-vector properties
+                            // (e.g. DQS.FIFO_MODE_SEL = 1'b0) literally against binary notation; Yosys emits
+                            // bit-vectors as hex (1'h0). Normalize short hex literals (1..8 bits) to binary.
+                            size_t q = val.find('\'');
+                            if (q != std::string::npos && q > 0 && q + 2 < val.size() && (val[q + 1] == 'h' || val[q + 1] == 'H')) {
+                                bool wok = true;
+                                for (size_t z = 0; z < q; ++z) if (!std::isdigit(static_cast<unsigned char>(val[z]))) wok = false;
+                                if (wok) {
+                                    int w = std::stoi(val.substr(0, q));
+                                    if (w >= 1 && w <= 8) {
+                                        std::string repl = format_verilog_Parameter_bits(val, w, 'b');
+                                        if (repl != val) {
+                                            JsonValue ch = JsonValue::object();
+                                            ch["module"] = current_mod;
+                                            ch["instance"] = inst;
+                                            ch["cell"] = cell_type.empty() ? JsonValue(nullptr) : JsonValue(cell_type);
+                                            ch["parameter"] = key;
+                                            ch["before"] = val;
+                                            ch["after"] = repl;
+                                            ch["policy"] = "Normalize short hex defparam to Gowin binary literal";
+                                            changed.push_back(std::move(ch));
+                                            line = pfx + rtrim(inst_raw) + (starts_with(inst, "\\") ? " " : "") + "." + key + " = " + repl + ";";
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1171,7 +1227,7 @@ struct CombTimingResult {
     std::unordered_map<SigBit, double> net_rem;
 };
 
-CombTimingResult compute_comb_arr_and_rem(const RtlilModule& module) {
+CombTimingResult compute_comb_arr_and_rem(const RtlilModule& module, const std::unordered_map<SigBit, double>* ext_in_arr = nullptr) {
     CombTimingResult res;
     std::unordered_map<SigBit, std::pair<std::string, std::string>> drivers;
     std::unordered_map<SigBit, int> load_cnt;
@@ -1284,6 +1340,11 @@ CombTimingResult compute_comb_arr_and_rem(const RtlilModule& module) {
     for (const auto& [_, pr] : module.ports) {
         if (pr.direction == "input" || pr.direction == "inout") {
             for (SigBit b : pr.bits) if (b >= 0) res.net_arr[b] = 360.0;
+        }
+    }
+    if (ext_in_arr) {
+        for (const auto& [b, av] : *ext_in_arr) {
+            if (b >= 0 && av > res.net_arr[b]) res.net_arr[b] = av;
         }
     }
     for (const auto& [n, c] : module.cells) {
@@ -1411,7 +1472,7 @@ CombTimingResult compute_comb_arr_and_rem(const RtlilModule& module) {
     return res;
 }
 
-std::pair<int64_t, int64_t> optimize_module_lut_pins(RtlilModule& module, bool permute_only = false) {
+std::pair<int64_t, int64_t> optimize_module_lut_pins(RtlilModule& module, bool permute_only = false, const std::unordered_map<SigBit, double>* ext_in_arr = nullptr) {
     std::unordered_map<SigBit, std::pair<std::string, std::string>> drivers;
     std::unordered_map<SigBit, int> load_cnt;
     for (const auto& [n, c] : module.cells) {
@@ -1514,13 +1575,42 @@ std::pair<int64_t, int64_t> optimize_module_lut_pins(RtlilModule& module, bool p
             for (SigBit b : pr.bits) if (b >= 0) net_arr[b] = 360.0;
         }
     }
+    if (ext_in_arr) {
+        for (const auto& [b, av] : *ext_in_arr) {
+            if (b >= 0 && av > net_arr[b]) net_arr[b] = av;
+        }
+    }
+    // Detect falling-edge FFs (DFFN* or DFF* whose CLK is driven by an INV/inverting LUT1)
+    // so half-cycle [F]->[R] signals receive I3 (fastest LUT4 pin) over rising-edge [R]->[R] signals.
+    std::unordered_set<SigBit> inv_clk_outputs;
+    for (const auto& [_, c] : module.cells) {
+        if (c.type == "INV") {
+            const auto* obs = c.connections.find_ptr("O");
+            if (obs && !obs->empty() && (*obs)[0] >= 0) inv_clk_outputs.insert((*obs)[0]);
+        } else if (c.type == "LUT1") {
+            const auto* ip = c.parameters.find_ptr("INIT");
+            const auto* obs = c.connections.find_ptr("F");
+            if (ip && obs && !obs->empty() && (*obs)[0] >= 0 && (parse_bin_u64(*ip) & 3ULL) == 1ULL) {
+                inv_clk_outputs.insert((*obs)[0]);
+            }
+        }
+    }
     for (const auto& [n, c] : module.cells) {
         if (comb_set.count(n) || c.type == "GND" || c.type == "VCC") continue;
         bool is_bsram = (c.type.find("SDP") != std::string::npos || c.type.find("BSRAM") != std::string::npos
                       || c.type.find("DPB") != std::string::npos || c.type.find("DPX9") != std::string::npos
                       || c.type == "SP" || c.type == "SPX9" || starts_with(c.type, "pROM"));
+        bool is_fall_ff = false;
+        if (starts_with(c.type, "DFF")) {
+            if (starts_with(c.type, "DFFN")) {
+                is_fall_ff = true;
+            } else if (const auto* cbs = c.connections.find_ptr("CLK"); cbs && !cbs->empty() && inv_clk_outputs.count((*cbs)[0])) {
+                is_fall_ff = true;
+            }
+        }
         double t_co = is_bsram ? 2150.0
-                    : ((c.type.find("MULT") != std::string::npos || c.type.find("ALU54") != std::string::npos) ? 2300.0 : 360.0);
+                    : ((c.type.find("MULT") != std::string::npos || c.type.find("ALU54") != std::string::npos) ? 2300.0
+                    : (is_fall_ff ? 1860.0 : 360.0));
         for (const auto& [p, bits] : c.connections) {
             if (c.port_directions.value_or(p, "") == "output") {
                 for (SigBit b : bits) if (b >= 0 && t_co > net_arr[b]) net_arr[b] = t_co;
@@ -1766,11 +1856,11 @@ std::pair<int64_t, int64_t> optimize_module_lut_pins(RtlilModule& module, bool p
         if (c.type == "LUT1" || c.type == "LUT2" || c.type == "LUT3" || c.type == "LUT4") ++total_luts;
     }
     size_t promo_cap = (total_luts <= 8000)
-        ? 2500u
-        : static_cast<size_t>(std::min<int64_t>(850, std::max<int64_t>(256, total_luts / 6)));
+        ? 4000u
+        : static_cast<size_t>(std::min<int64_t>(2000, std::max<int64_t>(512, total_luts / 4)));
     double slack_win = (total_luts <= 8000)
         ? 1e9
-        : std::max(2400.0, 0.30 * max_ep_arr);
+        : std::max(3200.0, 0.45 * max_ep_arr);
 
     struct PromoCand {
         double slack;
@@ -1812,7 +1902,7 @@ std::pair<int64_t, int64_t> optimize_module_lut_pins(RtlilModule& module, bool p
         }
         double gain = before - after;
         double slack = crit->second - before;
-        if (slack <= slack_win && gain >= 80.0) {
+        if (slack <= slack_win && gain >= 1.0) {
             promo_cands.push_back(PromoCand{slack, -gain, n, k, ins, order});
         }
     }
@@ -2005,6 +2095,76 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
                         for (size_t idx_b = 0; idx_b < pbits.size(); ++idx_b) {
                             if (pbits[idx_b] >= 0) {
                                 ext_port_loads[port_key(pc.type, pp, idx_b)] += p_bit_loads[pbits[idx_b]];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Propagate combinational arrival times across hierarchical submodule boundaries so LUT pin
+    // permutation inside child/sibling modules knows true input port arrival times (e.g. BSRAM -> FIFO -> TMDS).
+    std::unordered_map<std::string, double> port_in_arr, port_out_arr;
+    auto build_mod_ext_arr = [&](const std::string& mn, const RtlilModule& m) {
+        std::unordered_map<SigBit, double> ext_a;
+        for (const auto& [pname, prow] : m.ports) {
+            if (prow.direction == "input" || prow.direction == "inout") {
+                for (size_t idx_b = 0; idx_b < prow.bits.size(); ++idx_b) {
+                    SigBit b = prow.bits[idx_b];
+                    if (b < 0) continue;
+                    auto it = port_in_arr.find(port_key(mn, pname, idx_b));
+                    if (it != port_in_arr.end() && it->second > ext_a[b]) ext_a[b] = it->second;
+                }
+            }
+        }
+        for (const auto& [_, pc] : m.cells) {
+            if (!non_bb_names.count(pc.type)) continue;
+            const auto& cports = design.mod_ref(pc.type).ports;
+            for (const auto& [pp, pbits] : pc.connections) {
+                const auto* cp = cports.find_ptr(pp);
+                if (cp && (cp->direction == "output" || cp->direction == "inout")) {
+                    for (size_t idx_b = 0; idx_b < pbits.size(); ++idx_b) {
+                        SigBit b = pbits[idx_b];
+                        if (b < 0) continue;
+                        auto it = port_out_arr.find(port_key(pc.type, pp, idx_b));
+                        if (it != port_out_arr.end() && it->second > ext_a[b]) ext_a[b] = it->second;
+                    }
+                }
+            }
+        }
+        return ext_a;
+    };
+    for (int iter = 0; iter < 3; ++iter) {
+        for (const auto& [mn, mptr] : design.modules) {
+            if (!non_bb_names.count(mn)) continue;
+            const RtlilModule& m = *mptr;
+            auto ext_a = build_mod_ext_arr(mn, m);
+            auto ct = compute_comb_arr_and_rem(m, ext_a.empty() ? nullptr : &ext_a);
+            for (const auto& [pname, prow] : m.ports) {
+                if (prow.direction == "output" || prow.direction == "inout") {
+                    for (size_t idx_b = 0; idx_b < prow.bits.size(); ++idx_b) {
+                        SigBit b = prow.bits[idx_b];
+                        if (b >= 0 && ct.net_arr.count(b)) {
+                            double v = std::min(25000.0, ct.net_arr.at(b));
+                            auto& dst = port_out_arr[port_key(mn, pname, idx_b)];
+                            if (v > dst) dst = v;
+                        }
+                    }
+                }
+            }
+            for (const auto& [_, pc] : m.cells) {
+                if (!non_bb_names.count(pc.type)) continue;
+                const auto& cports = design.mod_ref(pc.type).ports;
+                for (const auto& [pp, pbits] : pc.connections) {
+                    const auto* cp = cports.find_ptr(pp);
+                    if (cp && (cp->direction == "input" || cp->direction == "inout")) {
+                        for (size_t idx_b = 0; idx_b < pbits.size(); ++idx_b) {
+                            SigBit b = pbits[idx_b];
+                            if (b >= 0 && ct.net_arr.count(b)) {
+                                double v = std::min(25000.0, ct.net_arr.at(b) + 420.0);
+                                auto& dst = port_in_arr[port_key(pc.type, pp, idx_b)];
+                                if (v > dst) dst = v;
                             }
                         }
                     }
@@ -2217,7 +2377,11 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
                 double d_arr = comb_t.net_arr[(*d_bits)[0]];
                 double q_rem = comb_t.net_rem[q];
                 if (d_arr >= 1600.0 && d_arr > q_rem + 500.0) {
-                    if (total_fo >= 400 && d_arr <= 6200.0) max_total_groups = 3;
+                    // Very high-fanout registers (e.g. >=256 sinks) inflate their own feedback d_arr via wire_ps(q);
+                    // replicating them into bounded groups shrinks both outgoing fanout and self-feedback delay.
+                    if (total_fo >= 512) max_total_groups = std::min(32, std::max(8, static_cast<int>((total_fo + 63) / 64)));
+                    else if (total_fo >= 256) max_total_groups = 8;
+                    else if (total_fo >= 128 && d_arr <= 6200.0) max_total_groups = 4;
                     else continue;
                 }
             }
@@ -2254,13 +2418,14 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
             if (auto iit = initial.find(q); iit != initial.end()) init_ch = iit->second;
             if (init_ch == 'x' || init_ch == 'z') continue;
             const std::string* param_init = c.parameters.find_ptr("INIT");
-            if (param_init) {
+            std::string pi_trim = param_init ? trim(*param_init) : std::string();
+            if (!pi_trim.empty()) {
                 bool ok01 = true;
-                for (char pc : *param_init) if (pc != '0' && pc != '1') ok01 = false;
+                for (char pc : pi_trim) if (pc != '0' && pc != '1') ok01 = false;
                 if (!ok01) continue;
             }
             if (init_ch == 0) {
-                init_ch = (param_init && !param_init->empty()) ? param_init->back() : ((c.type == "DFFSE" || c.type == "DFFPE") ? '1' : '0');
+                init_ch = !pi_trim.empty() ? pi_trim.back() : ((c.type == "DFFSE" || c.type == "DFFPE") ? '1' : '0');
             }
 
             std::unordered_map<std::string, std::vector<std::pair<std::string, int>>> by_cell;
@@ -2475,7 +2640,8 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
             }
         }
 
-        auto [lut_perm, lut_promo] = optimize_module_lut_pins(module);
+        auto mod_ext_arr = build_mod_ext_arr(name, module);
+        auto [lut_perm, lut_promo] = optimize_module_lut_pins(module, false, mod_ext_arr.empty() ? nullptr : &mod_ext_arr);
         tot_id_removed += static_cast<int64_t>(removed.size());
         tot_mux5 += static_cast<int64_t>(packed.as_arr().size());
         tot_lut_perm += lut_perm;

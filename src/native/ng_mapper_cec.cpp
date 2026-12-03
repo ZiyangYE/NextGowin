@@ -385,7 +385,7 @@ std::pair<RtlilDesign, JsonValue> rewrite_aig_modules(const RtlilDesign& lowered
                     std::string tgt_blif = path_join(pdir, "rewritten.blif");
                     write_blif_fast(src_blif, t.cut.blif_net, false);
 
-                    std::string phase = "&get -n; &syn2 -d -R 0; &if -g -K 6; &syn2 -d -R 0; &b -d; &put";
+                    std::string phase = "&get -n; &synch2; &if -g -K 6 -C 16; &b -d; &put";
                     std::string cmd = "read \"" + posix_path(src_blif) + "\"; strash; " + phase + "; " + phase
                                     + "; strash; write_blif \"" + posix_path(tgt_blif) + "\"; echo NEXTGOWIN_DONE";
                     ProcResult pr = run_process_to_log({runtime_paths().abc_exe, "-c", cmd}, pdir, path_join(pdir, "rewrite.log"), {}, eff_timeout);
@@ -1359,6 +1359,479 @@ JsonValue prove_native_boundary_cec(
 // ============================================================================
 namespace {
 
+// Lower deep pre-mapped LUT1..4 / MUX2_LUT5..7 / INV combinational cones inside non-blackbox
+// modules (e.g. pre-synthesized submodules / IP blocks) into bit-level $_* gates so ABC9 + formal CEC
+// can collapse excessive combinational depth. Never touches clock-driving inverters or kept cells/nets.
+std::vector<std::string> lower_deep_premapped_comb_modules(RtlilDesign& design, int min_depth = 6, int min_cells = 16) {
+    std::vector<std::string> lowered_mods;
+    auto is_clk_pin = [](std::string_view p) -> bool {
+        return starts_with(p, "CLK") || p == "G" || p == "PCLK" || p == "FCLK" || p == "ICLK" || p == "HCLKIN" || ends_with(p, "_CLK");
+    };
+    auto is_lut_type = [](const std::string& t) -> bool {
+        return t == "LUT1" || t == "LUT2" || t == "LUT3" || t == "LUT4";
+    };
+    auto is_mux_type = [](const std::string& t) -> bool {
+        return t == "MUX2_LUT5" || t == "MUX2_LUT6" || t == "MUX2_LUT7" || t == "MUX2_LUT8";
+    };
+
+    for (const auto& [mn, mptr] : design.modules) {
+        if (is_module_blackbox(*mptr)) continue;
+
+        // Protect wide MUX2_LUT7/8 trees and their dedicated I0/I1 leaf subtrees
+        // (abc9 -maxlut 6 cannot re-emit MUX2_LUT7/8), while still allowing all other
+        // deep pre-mapped LUT/MUX5/6/short-ALU cones in the module to be collapsed.
+        std::unordered_map<SigBit, std::string> raw_bit_drv;
+        for (const auto& [cn, c] : mptr->cells) {
+            std::string op = is_lut_type(c.type) ? "F" : (is_mux_type(c.type) ? "O" : "");
+            if (op.empty()) continue;
+            if (const auto* obs = c.connections.find_ptr(op); obs && obs->size() == 1 && (*obs)[0] >= 0) {
+                raw_bit_drv[(*obs)[0]] = cn;
+            }
+        }
+        std::unordered_set<std::string> protected_mux7;
+        {
+            std::deque<std::string> mq;
+            for (const auto& [cn, c] : mptr->cells) {
+                if (c.type == "MUX2_LUT7" || c.type == "MUX2_LUT8") {
+                    if (protected_mux7.insert(cn).second) mq.push_back(cn);
+                }
+            }
+            while (!mq.empty()) {
+                std::string cur = std::move(mq.front()); mq.pop_front();
+                const auto& c = mptr->cells.at(cur);
+                if (!is_mux_type(c.type)) continue;
+                for (const char* ip : {"I0", "I1"}) {
+                    if (const auto* ibs = c.connections.find_ptr(ip); ibs && ibs->size() == 1 && (*ibs)[0] >= 0) {
+                        auto it = raw_bit_drv.find((*ibs)[0]);
+                        if (it != raw_bit_drv.end()) {
+                            const auto& ch = mptr->cells.at(it->second);
+                            if (is_mux_type(ch.type) || is_lut_type(ch.type)) {
+                                if (protected_mux7.insert(it->second).second) mq.push_back(it->second);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        std::unordered_set<SigBit> clk_nets, kept_nets;
+        for (const auto& [_, nr] : mptr->netnames) {
+            if (is_kept_cell_or_net(nr.attributes)) {
+                for (SigBit b : nr.bits) if (b >= 0) kept_nets.insert(b);
+            }
+        }
+        for (const auto& [_, c] : mptr->cells) {
+            for (const auto& [pn, bs] : c.connections) {
+                std::string pd = c.port_directions.value_or(pn, "");
+                if (pd != "output" && is_clk_pin(pn)) {
+                    for (SigBit b : bs) if (b >= 0) clk_nets.insert(b);
+                }
+            }
+        }
+
+        // Also treat short mode-0/1/2 ALU chains (len <= 4, not kept) as eligible combinational cells
+        // inside deep pre-mapped modules so ABC9 can collapse logic across tiny 2..4-bit adders.
+        std::unordered_map<SigBit, int> bit_loads;
+        for (const auto& [_, c] : mptr->cells) {
+            for (const auto& [pn, bs] : c.connections) {
+                std::string pd = c.port_directions.value_or(pn, "");
+                if (pd == "input" || pd == "inout") for (SigBit b : bs) bit_loads[b] += 1;
+            }
+        }
+        for (const auto& [_, pr] : mptr->ports) {
+            if (pr.direction != "input") for (SigBit b : pr.bits) bit_loads[b] += 1;
+        }
+        for (const auto& [_, nr] : mptr->netnames) {
+            if (is_attr_truthy(nr.attributes, "keep")) for (SigBit b : nr.bits) bit_loads[b] += 1;
+        }
+        std::unordered_map<SigBit, std::string> alu_cout_drv;
+        std::unordered_map<std::string, std::vector<std::string>> alu_child;
+        std::vector<std::string> alu_list;
+        for (const auto& [cn, c] : mptr->cells) {
+            if (c.type == "ALU") {
+                alu_list.push_back(cn);
+                if (const auto* co = c.connections.find_ptr("COUT"); co && !co->empty()) alu_cout_drv[(*co)[0]] = cn;
+            }
+        }
+        for (const auto& cn : alu_list) {
+            const auto& c = mptr->cells.at(cn);
+            if (const auto* ci = c.connections.find_ptr("CIN"); ci && !ci->empty()) {
+                auto it = alu_cout_drv.find((*ci)[0]);
+                if (it != alu_cout_drv.end()) alu_child[it->second].push_back(cn);
+            }
+        }
+        std::unordered_set<std::string> short_alu_cells;
+        std::unordered_map<std::string, int> short_alu_gid;
+        std::vector<std::vector<std::string>> short_alu_groups;
+        for (const auto& root : alu_list) {
+            const auto& rc = mptr->cells.at(root);
+            const auto* rci = rc.connections.find_ptr("CIN");
+            if (rci && !rci->empty() && alu_cout_drv.count((*rci)[0])) continue;
+            std::vector<std::string> chain;
+            std::unordered_set<std::string> seen_c;
+            std::vector<std::string> stk{root};
+            bool ok_chain = true;
+            while (!stk.empty()) {
+                std::string cur = std::move(stk.back()); stk.pop_back();
+                if (!seen_c.insert(cur).second) { ok_chain = false; break; }
+                chain.push_back(cur);
+                if (auto it = alu_child.find(cur); it != alu_child.end()) {
+                    for (const auto& ch : it->second) stk.push_back(ch);
+                }
+            }
+            if (!ok_chain || chain.size() > 4) continue;
+            for (const auto& an : chain) {
+                const auto& ac = mptr->cells.at(an);
+                int mode = static_cast<int>(parse_bin_u64(ac.parameters.value_or("ALU_MODE", "0")));
+                if ((mode != 0 && mode != 1 && mode != 2) || is_kept_cell_or_net(ac.attributes)) { ok_chain = false; break; }
+                for (const char* ip : {"I0", "I1", "CIN"}) {
+                    const auto* ibs = ac.connections.find_ptr(ip);
+                    if (!ibs || ibs->size() != 1 || (*ibs)[0] == SIG_X || (*ibs)[0] == SIG_Z) { ok_chain = false; break; }
+                }
+                if (mode == 2) {
+                    const auto* ibs = ac.connections.find_ptr("I3");
+                    if (!ibs || ibs->size() != 1 || (*ibs)[0] == SIG_X || (*ibs)[0] == SIG_Z) { ok_chain = false; break; }
+                }
+                if (!ok_chain) break;
+                for (const char* op : {"SUM", "COUT"}) {
+                    if (const auto* obs = ac.connections.find_ptr(op); obs && !obs->empty() && (*obs)[0] >= 0) {
+                        if (clk_nets.count((*obs)[0]) || kept_nets.count((*obs)[0])) { ok_chain = false; break; }
+                    }
+                }
+                if (!ok_chain) break;
+            }
+            if (ok_chain) {
+                int gid = static_cast<int>(short_alu_groups.size());
+                for (const auto& an : chain) {
+                    short_alu_cells.insert(an);
+                    short_alu_gid[an] = gid;
+                }
+                short_alu_groups.push_back(std::move(chain));
+            }
+        }
+
+        std::unordered_map<SigBit, std::string> bit_drv;
+        std::vector<std::string> elig_names;
+        std::unordered_set<std::string> elig_set;
+        for (const auto& [cn, c] : mptr->cells) {
+            if (protected_mux7.count(cn)) continue;
+            if (short_alu_cells.count(cn)) {
+                bool dup = false;
+                for (const char* op : {"SUM", "COUT"}) {
+                    if (const auto* obs = c.connections.find_ptr(op); obs && !obs->empty() && (*obs)[0] >= 0) {
+                        if (bit_drv.count((*obs)[0])) dup = true;
+                    }
+                }
+                if (dup) continue;
+                for (const char* op : {"SUM", "COUT"}) {
+                    if (const auto* obs = c.connections.find_ptr(op); obs && !obs->empty() && (*obs)[0] >= 0) {
+                        bit_drv[(*obs)[0]] = cn;
+                    }
+                }
+                elig_names.push_back(cn);
+                elig_set.insert(cn);
+                continue;
+            }
+            if (is_kept_cell_or_net(c.attributes)) continue;
+            bool is_l = is_lut_type(c.type), is_m = is_mux_type(c.type), is_inv = (c.type == "INV");
+            if (!is_l && !is_m && !is_inv) continue;
+            std::string op = is_l ? "F" : "O";
+            const auto* obs = c.connections.find_ptr(op);
+            if (!obs || obs->size() != 1) continue;
+            SigBit ob = (*obs)[0];
+            if (ob < 0 || clk_nets.count(ob) || kept_nets.count(ob)) continue;
+            bool ok = true;
+            if (is_l) {
+                if (!c.parameters.contains("INIT")) ok = false;
+                int k = c.type.back() - '0';
+                for (int j = 0; j < k && ok; ++j) {
+                    const auto* ibs = c.connections.find_ptr("I" + std::to_string(j));
+                    if (!ibs || ibs->size() != 1 || (*ibs)[0] == SIG_X || (*ibs)[0] == SIG_Z) ok = false;
+                }
+            } else if (is_m) {
+                for (const char* ip : {"I0", "I1", "S0"}) {
+                    const auto* ibs = c.connections.find_ptr(ip);
+                    if (!ibs || ibs->size() != 1 || (*ibs)[0] == SIG_X || (*ibs)[0] == SIG_Z) ok = false;
+                }
+            } else {
+                const auto* ibs = c.connections.find_ptr("I");
+                if (!ibs || ibs->size() != 1 || (*ibs)[0] == SIG_X || (*ibs)[0] == SIG_Z) ok = false;
+            }
+            if (!ok) continue;
+            if (bit_drv.count(ob)) continue;
+            bit_drv[ob] = cn;
+            elig_names.push_back(cn);
+            elig_set.insert(cn);
+        }
+        if (static_cast<int>(elig_names.size()) < min_cells) continue;
+
+        // Topological combinational depth check
+        std::unordered_map<std::string, int> in_deg;
+        std::unordered_map<std::string, std::vector<std::string>> succ;
+        for (const auto& cn : elig_names) {
+            const RtlilCell& c = mptr->cells.at(cn);
+            std::unordered_set<std::string> preds;
+            for (const auto& [pn, bs] : c.connections) {
+                if (c.port_directions.value_or(pn, "") == "output") continue;
+                for (SigBit b : bs) {
+                    auto dit = bit_drv.find(b);
+                    if (dit != bit_drv.end() && dit->second != cn) preds.insert(dit->second);
+                }
+            }
+            in_deg[cn] = static_cast<int>(preds.size());
+            for (const auto& p : preds) succ[p].push_back(cn);
+        }
+        // Seed BSRAM output bits (+3 depth equivalent for ~1.8-2.1ns BSRAM tC2Q) so deep BSRAM-output
+        // mux trees (e.g. 3+ LUT4 levels after SDPB/SDPX9B) also get collapsed by ABC9 -maxlut 6.
+        std::unordered_set<SigBit> bsram_out_bits;
+        for (const auto& [_, c] : mptr->cells) {
+            if (c.type.find("SDP") != std::string::npos || c.type.find("DPB") != std::string::npos
+                || c.type.find("DPX9") != std::string::npos || c.type == "SP" || c.type == "SPX9"
+                || starts_with(c.type, "pROM")) {
+                for (const auto& [pn, bs] : c.connections) {
+                    if (c.port_directions.value_or(pn, "") == "output") {
+                        for (SigBit b : bs) if (b >= 0) bsram_out_bits.insert(b);
+                    }
+                }
+            }
+        }
+        std::deque<std::string> q;
+        std::unordered_map<std::string, int> depth;
+        for (const auto& cn : elig_names) {
+            int seed = (mptr->cells.at(cn).type == "INV") ? 0 : 1;
+            if (!bsram_out_bits.empty()) {
+                const RtlilCell& c = mptr->cells.at(cn);
+                bool from_bsram = false;
+                for (const auto& [pn, bs] : c.connections) {
+                    if (c.port_directions.value_or(pn, "") == "output") continue;
+                    for (SigBit b : bs) if (bsram_out_bits.count(b)) { from_bsram = true; break; }
+                    if (from_bsram) break;
+                }
+                if (from_bsram) seed += 3;
+            }
+            depth[cn] = seed;
+            if (in_deg[cn] == 0) q.push_back(cn);
+        }
+        int max_d = 0;
+        std::vector<std::string> topo_ord;
+        topo_ord.reserve(elig_names.size());
+        while (!q.empty()) {
+            std::string u = std::move(q.front()); q.pop_front();
+            topo_ord.push_back(u);
+            int du = depth[u];
+            if (du > max_d) max_d = du;
+            if (auto sit = succ.find(u); sit != succ.end()) {
+                for (const auto& v : sit->second) {
+                    int add = (mptr->cells.at(v).type == "INV") ? 0 : 1;
+                    if (du + add > depth[v]) depth[v] = du + add;
+                    if (--in_deg[v] == 0) q.push_back(v);
+                }
+            }
+        }
+        int eff_min_depth = (!bsram_out_bits.empty()) ? std::min(min_depth, 6) : min_depth;
+        if (topo_ord.size() != elig_names.size() || max_d < eff_min_depth) continue;
+
+        // Compute backward combinational depth so giant pre-mapped modules (e.g. >1500 LUTs)
+        // selectively collapse only deep cones (path_depth >= eff_min_depth - 2) without churning
+        // thousands of shallow 1..3-level glue LUTs.
+        std::vector<std::string> target_names = elig_names;
+        if (elig_names.size() > 1500) {
+            std::unordered_map<std::string, int> rev_depth;
+            rev_depth.reserve(elig_names.size());
+            for (auto it = topo_ord.rbegin(); it != topo_ord.rend(); ++it) {
+                const std::string& u = *it;
+                int add = (mptr->cells.at(u).type == "INV") ? 0 : 1;
+                int best_r = add;
+                if (auto sit = succ.find(u); sit != succ.end()) {
+                    for (const auto& v : sit->second) {
+                        int cand = add + rev_depth[v];
+                        if (cand > best_r) best_r = cand;
+                    }
+                }
+                rev_depth[u] = best_r;
+            }
+            int cone_thr = std::max(5, eff_min_depth - 2);
+            // Protect shallow (<= 4-hop) fanin cones of falling-edge FFs (DFFN* or INV-clocked DFF*)
+            // because ABC9 maps all POs to the longest full-cycle path and area-recovery can deepen
+            // half-cycle [R]->[F] cones.
+            std::unordered_set<SigBit> inv_out_bits;
+            for (const auto& [_, c] : mptr->cells) {
+                if (c.type == "INV") {
+                    if (const auto* obs = c.connections.find_ptr("O"); obs && obs->size() == 1 && (*obs)[0] >= 0) {
+                        inv_out_bits.insert((*obs)[0]);
+                    }
+                }
+            }
+            std::unordered_set<std::string> fall_ff_protect;
+            {
+                std::deque<std::pair<std::string, int>> fq;
+                for (const auto& [_, c] : mptr->cells) {
+                    if (!starts_with(c.type, "DFF")) continue;
+                    bool is_fall = starts_with(c.type, "DFFN");
+                    if (!is_fall) {
+                        if (const auto* ck = c.connections.find_ptr("CLK"); ck && !ck->empty() && inv_out_bits.count((*ck)[0])) {
+                            is_fall = true;
+                        }
+                    }
+                    if (!is_fall) continue;
+                    for (const char* dp : {"D", "CE"}) {
+                        if (const auto* dbs = c.connections.find_ptr(dp); dbs && dbs->size() == 1 && (*dbs)[0] >= 0) {
+                            auto dit = bit_drv.find((*dbs)[0]);
+                            if (dit != bit_drv.end() && fall_ff_protect.insert(dit->second).second) {
+                                fq.emplace_back(dit->second, 1);
+                            }
+                        }
+                    }
+                }
+                while (!fq.empty()) {
+                    auto [cur, hops] = std::move(fq.front()); fq.pop_front();
+                    const auto& c = mptr->cells.at(cur);
+                    for (const auto& [pn, bs] : c.connections) {
+                        if (c.port_directions.value_or(pn, "") == "output") continue;
+                        for (SigBit b : bs) {
+                            auto dit = bit_drv.find(b);
+                            if (dit != bit_drv.end() && fall_ff_protect.insert(dit->second).second) {
+                                fq.emplace_back(dit->second, hops + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            std::unordered_set<std::string> sel_set;
+            for (const auto& cn : elig_names) {
+                if (fall_ff_protect.count(cn)) continue;
+                int add = (mptr->cells.at(cn).type == "INV") ? 0 : 1;
+                int pd = depth[cn] + rev_depth[cn] - add;
+                if (pd >= cone_thr) sel_set.insert(cn);
+            }
+            // Keep short ALU chains atomic (all-or-none)
+            for (const auto& grp : short_alu_groups) {
+                bool any_sel = false;
+                for (const auto& an : grp) if (sel_set.count(an)) { any_sel = true; break; }
+                if (any_sel) for (const auto& an : grp) if (elig_set.count(an)) sel_set.insert(an);
+            }
+            // Keep MUX2_LUT5/6 trees atomic (all-or-none with their dedicated I0/I1 drivers)
+            std::unordered_map<std::string, std::vector<std::string>> mux_adj;
+            for (const auto& cn : elig_names) {
+                const auto& c = mptr->cells.at(cn);
+                if (is_mux_type(c.type)) {
+                    for (const char* ip : {"I0", "I1"}) {
+                        if (const auto* ibs = c.connections.find_ptr(ip); ibs && ibs->size() == 1 && (*ibs)[0] >= 0) {
+                            auto dit = bit_drv.find((*ibs)[0]);
+                            if (dit != bit_drv.end()) {
+                                mux_adj[cn].push_back(dit->second);
+                                mux_adj[dit->second].push_back(cn);
+                            }
+                        }
+                    }
+                }
+            }
+            std::deque<std::string> mq(sel_set.begin(), sel_set.end());
+            while (!mq.empty()) {
+                std::string cur = std::move(mq.front()); mq.pop_front();
+                if (auto ait = mux_adj.find(cur); ait != mux_adj.end()) {
+                    for (const auto& nb : ait->second) {
+                        if (sel_set.insert(nb).second) mq.push_back(nb);
+                    }
+                }
+            }
+            target_names.clear();
+            for (const auto& cn : elig_names) if (sel_set.count(cn)) target_names.push_back(cn);
+            if (static_cast<int>(target_names.size()) < min_cells) continue;
+        }
+
+        RtlilModule& m = design.mod_mut(mn);
+        int32_t maximum = max_module_bit(m);
+        int64_t gseq = 0;
+        auto mk_gate = [&](const std::string& kind, const std::vector<std::pair<std::string, SigBit>>& ins, std::optional<SigBit> out_opt) -> SigBit {
+            SigBit ob = out_opt.has_value() ? *out_opt : ++maximum;
+            std::string gn;
+            do { gn = "ng_pml_" + std::to_string(gseq++); } while (m.cells.contains(gn));
+            RtlilCell gc;
+            gc.type = kind;
+            for (const auto& [pk, pb] : ins) {
+                gc.connections.set(pk, {pb});
+                gc.port_directions.set(pk, "input");
+            }
+            gc.connections.set("Y", {ob});
+            gc.port_directions.set("Y", "output");
+            m.cells.set(gn, std::move(gc));
+            return ob;
+        };
+
+        std::function<SigBit(const std::vector<SigBit>&, int, uint64_t, std::optional<SigBit>)> shannon;
+        shannon = [&](const std::vector<SigBit>& ins, int var_idx, uint64_t tt, std::optional<SigBit> dst) -> SigBit {
+            int nbits = 1 << (var_idx + 1);
+            uint64_t mask = (nbits >= 64) ? ~0ULL : ((1ULL << nbits) - 1ULL);
+            uint64_t v = tt & mask;
+            if (v == 0ULL) {
+                return dst.has_value() ? mk_gate("$_BUF_", {{"A", SIG_0}}, dst) : SIG_0;
+            }
+            if (v == mask) {
+                return dst.has_value() ? mk_gate("$_BUF_", {{"A", SIG_1}}, dst) : SIG_1;
+            }
+            int half = 1 << var_idx;
+            uint64_t hmask = (1ULL << half) - 1ULL;
+            uint64_t lo = v & hmask;
+            uint64_t hi = (v >> half) & hmask;
+            if (lo == hi) {
+                return shannon(ins, var_idx - 1, lo, dst);
+            }
+            if (lo == 0ULL && hi == hmask) {
+                return dst.has_value() ? mk_gate("$_BUF_", {{"A", ins[var_idx]}}, dst) : ins[var_idx];
+            }
+            if (lo == hmask && hi == 0ULL) {
+                return mk_gate("$_NOT_", {{"A", ins[var_idx]}}, dst);
+            }
+            SigBit b0 = shannon(ins, var_idx - 1, lo, std::nullopt);
+            SigBit b1 = shannon(ins, var_idx - 1, hi, std::nullopt);
+            return mk_gate("$_MUX_", {{"A", b0}, {"B", b1}, {"S", ins[var_idx]}}, dst);
+        };
+
+        for (const auto& cn : target_names) {
+            RtlilCell c = m.cells.at(cn);
+            m.cells.erase(cn);
+            if (c.type == "ALU") {
+                int mode = static_cast<int>(parse_bin_u64(c.parameters.value_or("ALU_MODE", "0")));
+                SigBit i0 = c.connections.at("I0")[0];
+                SigBit i1 = c.connections.at("I1")[0];
+                SigBit cin = c.connections.at("CIN")[0];
+                SigBit cout = (c.connections.contains("COUT") && !c.connections.at("COUT").empty()) ? c.connections.at("COUT")[0] : -1;
+                SigBit sum_b = (c.connections.contains("SUM") && !c.connections.at("SUM").empty()) ? c.connections.at("SUM")[0] : -1;
+                SigBit x = mk_gate("$_XOR_", {{"A", i0}, {"B", i1}}, std::nullopt);
+                SigBit ctrl = (mode == 0) ? SIG_1 : ((mode == 1) ? SIG_0 : c.connections.at("I3")[0]);
+                if (ctrl == SIG_0) x = mk_gate("$_NOT_", {{"A", x}}, std::nullopt);
+                else if (ctrl != SIG_1) {
+                    SigBit inv = mk_gate("$_NOT_", {{"A", ctrl}}, std::nullopt);
+                    x = mk_gate("$_XOR_", {{"A", x}, {"B", inv}}, std::nullopt);
+                }
+                if (cout >= 0 && (bit_loads[cout] > 0 || alu_child.count(cn))) {
+                    mk_gate("$_MUX_", {{"A", i0}, {"B", cin}, {"S", x}}, cout);
+                }
+                if (sum_b >= 0 && bit_loads[sum_b] > 0) {
+                    mk_gate("$_XOR_", {{"A", x}, {"B", cin}}, sum_b);
+                }
+            } else if (c.type == "INV") {
+                mk_gate("$_NOT_", {{"A", c.connections.at("I")[0]}}, c.connections.at("O")[0]);
+            } else if (is_mux_type(c.type)) {
+                mk_gate("$_MUX_", {
+                    {"A", c.connections.at("I0")[0]},
+                    {"B", c.connections.at("I1")[0]},
+                    {"S", c.connections.at("S0")[0]}
+                }, c.connections.at("O")[0]);
+            } else {
+                int k = c.type.back() - '0';
+                std::vector<SigBit> ins(static_cast<size_t>(k));
+                for (int j = 0; j < k; ++j) ins[static_cast<size_t>(j)] = c.connections.at("I" + std::to_string(j))[0];
+                uint64_t truth = parse_bin_u64(c.parameters.at("INIT"));
+                shannon(ins, k - 1, truth, c.connections.at("F")[0]);
+            }
+        }
+        lowered_mods.push_back(mn);
+    }
+    return lowered_mods;
+}
+
 std::pair<JsonValue, RtlilDesign> run_box_mapper(
     std::string_view source_json,
     std::string_view out_dir,
@@ -1376,6 +1849,7 @@ std::pair<JsonValue, RtlilDesign> run_box_mapper(
     std::string src_sha = sha256_file(source);
     RtlilDesign original = parse_rtlil_json(raw_src_bytes);
     auto [lowered, lowering] = lower_carry_only_chains(original, 10);
+    auto deep_premapped_mods = lower_deep_premapped_comb_modules(lowered, 9, 32);
 
     std::string lut_model_p = path_join(runtime_paths().res_root, "results\\timing\\gowin138_model.json");
     JsonValue lut_model = parse_json_file(lut_model_p);
@@ -1504,7 +1978,16 @@ std::pair<JsonValue, RtlilDesign> run_box_mapper(
             ycmds.push_back("read_verilog -overwrite -specify -lib " + quote_yosys_path(timing_lib));
             ycmds.push_back("sort");
             ycmds.push_back("read_verilog -icells -lib -specify +/abc9_model.v");
-            ycmds.push_back("select " + join_strings(active, " ") + " A:abc9_lut A:abc9_box A:abc9_box_id A:abc9_flop");
+            std::vector<std::string> sel_active;
+            sel_active.reserve(active.size());
+            for (const auto& am : active) {
+                if (!am.empty() && (am[0] == '~' || am[0] == '=' || am[0] == '%' || am[0] == '@' || am[0] == '$')) {
+                    sel_active.push_back("\\" + am);
+                } else {
+                    sel_active.push_back(am);
+                }
+            }
+            ycmds.push_back("select " + join_strings(sel_active, " ") + " A:abc9_lut A:abc9_box A:abc9_box_id A:abc9_flop");
             ycmds.push_back(abc9_cmd);
             ycmds.push_back("techmap -map +/gowin/cells_map.v");
             ycmds.push_back("opt_lut_ins -tech gowin");

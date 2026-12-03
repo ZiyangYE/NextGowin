@@ -1,14 +1,12 @@
 # Supported Environment & Known Limitations (`docs/LIMITATIONS.md`)
 
-> **PLL support has a known unresolved issue. Other parts of this release may also contain numerous undiscovered defects.**
-
 1. **Operating System & CPU Baseline**:
    - Requires **64-bit Windows 10 or Windows 11** on any x86-64 processor supporting **SSE2 and SSE3** (all mainstream x86 CPUs released after 2007).
    - Higher SIMD tiers (`AVX2`, `GFNI`, `AVX-512`) and runtime tier dispatch are intentionally omitted; only the deterministic Tier 1 baseline is shipped.
 
 2. **Local Gowin Installation Dependency**:
    - NextGowin does **not** redistribute proprietary Gowin DLLs, executables, or device databases.
-   - A local Windows installation of **Gowin V1.9.12.04 x64** (`Gowin_V1.9.12.04_x64`) configured via `bin/gowin-path.txt` is officially supported and validated.
+   - A local Windows installation of **[Gowin V1.9.12.04 x64](https://eda.gowinsemi.cn/Gowin_V1.9.12.04_x64_win.zip)** (`Gowin_V1.9.12.04_x64`) configured via `bin/gowin-path.txt` is officially supported and validated.
    - Frontend RTL/IP elaboration (`01_frontend`) uses Gowin's `gwsyn.dll` (`dev` + `extract` only, stopping strictly before vendor synthesis/mapping), and post-route STA / fusemap encoding (`06_pnr`) uses Gowin's `gowin.dll` (with `vendor_placement_executed = false` and `vendor_routing_executed = false`).
    - Running against a non-`V1.9.12.04` Gowin installation triggers an interactive **Continue / Cancel** warning dialog; device-database or ABI changes in untested Gowin releases may cause verification checks to reject the run.
 

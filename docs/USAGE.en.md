@@ -14,7 +14,7 @@ C:\Gowin\Gowin_V1.9.12.04_x64
 - Lines starting with `#` and blank lines are ignored; exactly one active path line must be present.
 
 ### Supported & Validated Gowin Version
-- **Officially supported and validated version**: **Gowin V1.9.12.04 x64** (`Gowin_V1.9.12.04_x64`).
+- **Officially supported and validated version**: **[Gowin V1.9.12.04 x64](https://eda.gowinsemi.cn/Gowin_V1.9.12.04_x64_win.zip)** (`Gowin_V1.9.12.04_x64`).
 - **Other versions**: If another Gowin version (or modified SDK binary/database) is detected, NextGowin displays a modal warning dialog identifying both the **expected** (`Gowin V1.9.12.04 x64`) and **detected** versions with **Continue** and **Cancel** buttons:
   - **Cancel**: Aborts cleanly (exit code `8`) before running any synthesis or P&R stage.
   - **Continue**: Records the version-mismatch warning in console output, `nextgowin.log`, and `manifest.json`, and continues execution while keeping all equivalence, placement/routing legality, timing, and bitstream frame-CRC checks strictly enforced.

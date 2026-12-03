@@ -330,9 +330,11 @@ def main() -> None:
     if not args.skip_abc:
         build_abc_tier1(cl_exe, link_exe, env, bin_dir / "abc.exe", work_dir, trim_flag, args.clean)
 
-    # 4. Disassembly ISA audit across compiled application .obj files (zero AVX/AVX2/AVX-512/GFNI/POPCNT/BMI2)
+    # 4. Disassembly ISA audit across compiled application .obj files (zero unguarded AVX/AVX2/AVX-512/GFNI/POPCNT/BMI2;
+    #    Windows SDK 10.0.26100+ UCRT <wchar.h> emits runtime _Avx2WmemEnabled-guarded inline wmemchr/wmemcmp blocks)
     dumpbin_exe = str(msvc / "bin/Hostx64/x64/dumpbin.exe")
     bad_isa_re = re.compile(r"\b(ymm\d+|zmm\d+|vmov[a-z0-9]+|vpadd[a-z0-9]+|vpxor[a-z0-9]*|vpand[a-z0-9]*|vgf2p8[a-z0-9]+|popcnt|lzcnt|bzhi|pdep|pext)\b")
+    ucrt_avx2_wmem_allowed = {"vmovdqu", "ymm0", "ymm1"}
     audit_objs = [
         cli_obj / "nextgowin_cli.obj",
         work_dir / "syn_tier1/syn_accel_tiered.obj",
@@ -345,10 +347,17 @@ def main() -> None:
         dis = subprocess.run([dumpbin_exe, "/disasm:nobytes", str(ob_p)], env=env, capture_output=True, text=True)
         if dis.returncode != 0:
             raise RuntimeError(f"dumpbin ISA audit failed on {ob_p}")
-        hits = sorted(set(m.group(1) for m in bad_isa_re.finditer(dis.stdout)))
-        if hits:
-            raise RuntimeError(f"Tier-1 ISA violation in {ob_p.name}: {hits}")
-    print(f"[OK] Tier-1 ISA audit passed across {len(audit_objs)} application .obj units (zero AVX/AVX2/AVX-512/GFNI/POPCNT/BMI2)", flush=True)
+        bad_hits: set[str] = set()
+        for blk in re.split(r"\r?\n\r?\n", dis.stdout):
+            m_hits = set(m.group(1) for m in bad_isa_re.finditer(blk))
+            if not m_hits:
+                continue
+            if "[_Avx2WmemEnabled]" in blk and m_hits.issubset(ucrt_avx2_wmem_allowed):
+                continue
+            bad_hits.update(m_hits)
+        if bad_hits:
+            raise RuntimeError(f"Tier-1 ISA violation in {ob_p.name}: {sorted(bad_hits)}")
+    print(f"[OK] Tier-1 ISA audit passed across {len(audit_objs)} application .obj units (zero unguarded AVX/AVX2/AVX-512/GFNI/POPCNT/BMI2)", flush=True)
 
 
 if __name__ == "__main__":

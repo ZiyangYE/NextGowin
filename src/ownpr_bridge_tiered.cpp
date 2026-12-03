@@ -184,6 +184,9 @@ struct BridgeState {
     std::vector<int32_t> bfs_stamp;
     int32_t cur_stamp = 1;
 
+    // Optional per-node HCLK trunk rank (0 = non-HCLK, 1 = HCLK0, 2 = HCLK1, 3 = HCLK2, 4 = HCLK3)
+    std::vector<uint8_t> hclk_slot_rank;
+
     // Last completed PathFinder route records
     std::vector<int32_t> routed_children;
     std::vector<int32_t> routed_parents;
@@ -2122,23 +2125,27 @@ EXPORT int32_t bridge_place_design(
                         if (lvl_m < 7 && c60_after_add(st, mc0, mc1) > c60_lim) continue;
                         if (lvl_m == 5) {
                             if (st.mux5_cnt > step.mux5_lim) continue;
+                            if (step.cap <= 6 && st.lut_cnt >= 4) continue; // Avoid stacking MUX5 on top of MUX6 (OF d=0 trap)
                             if (step.h_nbr_lim < 8) {
                                 int h_nbr = static_cast<int>(cfus[r * 184 + (c - 1)].mux5_cnt) +
                                             static_cast<int>(cfus[r * 184 + (c + 1)].mux5_cnt);
                                 if (h_nbr > step.h_nbr_lim) continue;
                             }
-                            const int cand_s0[4] = {6, 4, 2, 0}; // Prefer slots 6,7 first (preserves all 3 FF domains!)
+                            // Prefer CLS2/1/0 (slots 4,2,0) before slow CLS3 (slot 6)
+                            const int cand_s0[4] = {4, 2, 0, 6};
                             for (int s0 : cand_s0) {
+                                if (step.cap <= 6 && s0 == 6) continue;
                                 if (!st.slot_used[s0] && !st.slot_used[s0 + 1]) {
                                     best_r = r; best_c = c; best_root_s = s0; break;
                                 }
                             }
                         } else if (lvl_m == 6) {
-                            // Prefer root_slot=5 (slots 4..7, preserves dom0 & dom1!) before root_slot=1 (slots 0..3)
-                            if (!st.slot_used[4] && !st.slot_used[5] && !st.slot_used[6] && !st.slot_used[7]) {
-                                best_r = r; best_c = c; best_root_s = 5;
-                            } else if (!st.slot_used[0] && !st.slot_used[1] && !st.slot_used[2] && !st.slot_used[3]) {
+                            if (step.cap <= 6 && st.mux5_cnt > 0) continue; // Avoid stacking MUX6 on top of MUX5
+                            // Prefer root_slot=1 (slots 0..3, CLS0+CLS1 fast exits!) before root_slot=5 (slots 4..7, includes CLS3)
+                            if (!st.slot_used[0] && !st.slot_used[1] && !st.slot_used[2] && !st.slot_used[3]) {
                                 best_r = r; best_c = c; best_root_s = 1;
+                            } else if (!st.slot_used[4] && !st.slot_used[5] && !st.slot_used[6] && !st.slot_used[7]) {
+                                best_r = r; best_c = c; best_root_s = 5;
                             }
                         } else {
                             if (st.used_cnt == 0) {
@@ -2197,7 +2204,9 @@ EXPORT int32_t bridge_place_design(
         cs_groups[unit_cs[u]].push_back(u);
     }
 
-    const int large_cs_order[8] = {4, 5, 6, 7, 0, 1, 2, 3};
+    // On GW5AST-138B, CLS3 (slots 6..7) has ~0.50-0.75ns higher Q/F exit delay than CLS0..2 (slots 0..5).
+    // Always prefer CLS0..2 before CLS3.
+    const int large_cs_order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     const int small_cs_order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 
     struct FFPacket {
@@ -2290,7 +2299,7 @@ EXPORT int32_t bridge_place_design(
     cs_opened.reserve(cs_keys.size() * 2 + 16);
     int unopened_cs_cnt = static_cast<int>(cs_keys.size());
 
-    auto place_ff_group = [&](auto& self, const int32_t* us, int cnt, int cs) -> bool {
+    auto place_ff_group = [&](auto& self, const int32_t* us, int cnt, int cs, bool crit_pkt = false) -> bool {
         float sr = 0.0f, sc = 0.0f;
         for (int i = 0; i < cnt; ++i) { sr += r_pos[us[i]]; sc += c_pos[us[i]]; }
         int rt = std::clamp(static_cast<int>(std::lround(sr / static_cast<float>(cnt))), 1, 109);
@@ -2307,15 +2316,17 @@ EXPORT int32_t bridge_place_design(
         auto try_tile = [&](int r, int c, int cap_lim, bool existing_only, int c60_lim) -> bool {
             auto& st = cfus[r * 184 + c];
             if (!st.valid || st.exclusive || st.used_cnt + cnt > cap_lim) return false;
+            if (cap_lim <= 6 && st.mux5_cnt > 0) return false;
             if (lut_add > 0 && cap_lim < 8 && st.lut_cnt + lut_add > 5) return false;
             // 1. Check already-open matching domain in this tile (0 new hardware domains & 0 new c60 nets!)
-            const int dom_try_exist[3] = {2, 0, 1};
+            // Prefer dom0/dom1 (CLS0..1) and dom2 low slots (CLS2: 4..5) before CLS3 (6..7).
+            const int dom_try_exist[3] = {0, 1, 2};
             for (int d : dom_try_exist) {
                 if (st.dom_cs[d] != cs) continue;
                 if (c60_after_add(st, fc0, fc1) > 4) continue;
                 int fnd = 0;
                 int s_lo = (d == 0) ? 0 : ((d == 1) ? 2 : 4);
-                int s_hi = (d == 0) ? 1 : ((d == 1) ? 3 : 7);
+                int s_hi = (d == 0) ? 1 : ((d == 1) ? 3 : ((cap_lim <= 6 && cnt <= 2) ? 5 : 7));
                 for (int s = s_lo; s <= s_hi && fnd < cnt; ++s) {
                     if (!st.slot_used[s]) best_s[fnd++] = s;
                 }
@@ -2330,7 +2341,7 @@ EXPORT int32_t bridge_place_design(
                 if (st.dom_cs[d] != -1) continue;
                 int fnd = 0;
                 int s_lo = (d == 0) ? 0 : ((d == 1) ? 2 : 4);
-                int s_hi = (d == 0) ? 1 : ((d == 1) ? 3 : 7);
+                int s_hi = (d == 0) ? 1 : ((d == 1) ? 3 : ((cap_lim <= 6 && cnt <= 2) ? 5 : 7));
                 for (int s = s_lo; s <= s_hi && fnd < cnt; ++s) {
                     if (!st.slot_used[s]) best_s[fnd++] = s;
                 }
@@ -2365,7 +2376,7 @@ EXPORT int32_t bridge_place_design(
         // (using dom0/dom1 alongside e.g. MUX2_LUT5 in slots 6..7) rather than flying 80+ columns across the chip!
         if (best_r < 0 && cnt >= 3 && !must_reuse && dom_free_rem > unopened_cs_cnt + 2048) {
             int half = cnt / 2;
-            return self(self, us, half, cs) && self(self, us + half, cnt - half, cs);
+            return self(self, us, half, cs, crit_pkt) && self(self, us + half, cnt - half, cs, crit_pkt);
         }
         if (best_r < 0) spiral_search(16, 8, false, 3);
         if (best_r < 0) spiral_search(290, 8, false, 3);
@@ -2379,7 +2390,7 @@ EXPORT int32_t bridge_place_design(
 
         if (best_r < 0 && cnt >= 2) {
             int half = cnt / 2;
-            return self(self, us, half, cs) && self(self, us + half, cnt - half, cs);
+            return self(self, us, half, cs, crit_pkt) && self(self, us + half, cnt - half, cs, crit_pkt);
         }
         if (best_r < 0) return false;
 
@@ -2412,7 +2423,20 @@ EXPORT int32_t bridge_place_design(
 
     for (size_t pi = 0; pi < ff_packets.size(); ++pi) {
         const auto& pkt = ff_packets[pi];
-        if (!place_ff_group(place_ff_group, pkt.units, pkt.cnt, pkt.cs)) {
+        bool is_crit_pkt = (pkt.crit_max >= 0.8f);
+        // Split high-criticality 3/4-FF packets into pairs when ample domains remain so critical FFs
+        // land in fast CLS0..2 (slots 0..5) instead of slow CLS3 (slots 6..7).
+        if (pkt.cnt >= 3 && is_crit_pkt && dom_free_rem > unopened_cs_cnt + 2048) {
+            int half = pkt.cnt / 2;
+            if (!place_ff_group(place_ff_group, pkt.units, half, pkt.cs, true) ||
+                !place_ff_group(place_ff_group, pkt.units + half, pkt.cnt - half, pkt.cs, true)) {
+                std::fprintf(stdout, "[ownpr-place-err] pi=%zu/%zu split cnt=%d cs=%d\n", pi, ff_packets.size(), pkt.cnt, pkt.cs);
+                std::fflush(stdout);
+                return -15;
+            }
+            continue;
+        }
+        if (!place_ff_group(place_ff_group, pkt.units, pkt.cnt, pkt.cs, is_crit_pkt)) {
             std::fprintf(stdout, "[ownpr-place-err] pi=%zu/%zu cnt=%d cs=%d hist=%d dom_free=%d unopened=%d\n",
                          pi, ff_packets.size(), pkt.cnt, pkt.cs, cs_hist[pkt.cs], dom_free_rem, unopened_cs_cnt);
             std::fflush(stdout);
@@ -2430,7 +2454,7 @@ EXPORT int32_t bridge_place_design(
         int best_r = -1, best_c = -1, best_s = -1;
         struct LutStep { int rad; int cap; int lut_lim; };
         const LutStep lut_sched[4] = {
-            {4,  dense_soft_cap, 5},
+            {4,  6,              5},
             {8,  7,              6},
             {16, 8,              7},
             {290,8,              8},
@@ -2439,6 +2463,7 @@ EXPORT int32_t bridge_place_design(
             if (best_s >= 0) break;
             int max_rad = step.rad;
             int cap_lim = step.cap;
+            int max_slot = (cap_lim <= 6) ? 6 : 8;
             for (int rad = 0; rad <= max_rad && best_s < 0; ++rad) {
                 for (int dr = -rad; dr <= rad && best_s < 0; ++dr) {
                     int r = rt + dr;
@@ -2450,8 +2475,9 @@ EXPORT int32_t bridge_place_design(
                         if (c < 1 || c > 182) continue;
                         auto& st = cfus[r * 184 + c];
                         if (!st.valid || st.exclusive || st.used_cnt >= cap_lim || st.lut_cnt >= step.lut_lim) continue;
+                        if (cap_lim <= 6 && st.mux5_cnt > 0) continue;
                         if (step.lut_lim < 8 && st.mux5_cnt >= 1 && st.c60_cnt >= 3) continue;
-                        for (int s = 0; s < 8; ++s) {
+                        for (int s = 0; s < max_slot; ++s) {
                             if (!st.slot_used[s]) {
                                 best_r = r; best_c = c; best_s = s; break;
                             }
@@ -2640,8 +2666,10 @@ EXPORT int32_t bridge_place_design(
                 if (w_sum <= 1e-4f) continue;
                 int rt = std::clamp(static_cast<int>(std::lround(wr_sum / w_sum)), 1, 109);
                 int ct = std::clamp(static_cast<int>(std::lround(wc_sum / w_sum)), 1, 182);
+                bool cur_in_cls3 = (out_slot[u] >= 6);
                 int cur_dist = std::abs(rt - out_r[u]) + std::abs(ct - out_c[u]);
-                if (cur_dist <= 1) continue;
+                if (cur_dist <= 1 && !cur_in_cls3) continue;
+                if (cur_in_cls3) cur_cost += 12.0f;
 
                 int32_t mc0, mc1;
                 unit_c60_pair(u, mc0, mc1);
@@ -2659,18 +2687,21 @@ EXPORT int32_t bridge_place_design(
                             auto& st = cfus[r * 184 + c];
                             if (st.valid != 2 || st.exclusive || st.used_cnt + 2 > eff_cap) continue;
                             if (st.mux5_cnt >= 1) continue;
+                            if (eff_cap <= 6 && st.lut_cnt >= 4) continue;
                             if (eff_cap < 8 && st.lut_cnt + 2 > 6) continue;
                             int h_nbr = static_cast<int>(cfus[r * 184 + (c - 1)].mux5_cnt) +
                                         static_cast<int>(cfus[r * 184 + (c + 1)].mux5_cnt);
                             if (h_nbr > 2) continue;
                             if (c60_after_add(st, mc0, mc1) > 3) continue;
                             int cand_s = -1;
-                            const int cand_s0[4] = {6, 4, 2, 0};
-                            for (int s0 : cand_s0) {
+                            const int cand_s0[4] = {4, 2, 0, 6};
+                            int max_m5 = (eff_cap <= 6) ? 3 : 4;
+                            for (int mi = 0; mi < max_m5; ++mi) {
+                                int s0 = cand_s0[mi];
                                 if (!st.slot_used[s0] && !st.slot_used[s0 + 1]) { cand_s = s0; break; }
                             }
                             if (cand_s < 0) continue;
-                            float nc = 0.0f;
+                            float nc = (cand_s >= 6) ? 12.0f : 0.0f;
                             for (int32_t k = u_net_off[u]; k < u_net_off[u + 1]; ++k) {
                                 int32_t e = u_nets[k];
                                 int32_t b = pnet_offsets[e], en = pnet_offsets[e + 1];
@@ -2701,6 +2732,8 @@ EXPORT int32_t bridge_place_design(
                     auto& ost = cfus[orow * 184 + ocol];
                     ost.slot_used[osl] = 0;
                     ost.slot_used[osl + 1] = 0;
+                    ost.slot_unit[osl] = -1;
+                    ost.slot_unit[osl + 1] = -1;
                     ost.used_cnt -= 2;
                     --ost.mux5_cnt;
                     ost.lut_cnt -= 2;
@@ -2709,6 +2742,8 @@ EXPORT int32_t bridge_place_design(
                     auto& nst = cfus[best_r * 184 + best_c];
                     nst.slot_used[best_s] = 1;
                     nst.slot_used[best_s + 1] = 1;
+                    nst.slot_unit[best_s] = u;
+                    nst.slot_unit[best_s + 1] = u;
                     nst.used_cnt += 2;
                     ++nst.mux5_cnt;
                     nst.lut_cnt += 2;
@@ -2726,6 +2761,7 @@ EXPORT int32_t bridge_place_design(
         for (size_t idx_u = 0; idx_u < refine_cnt; ++idx_u) {
             int32_t u = single_units[idx_u];
             const int eff_cap = (unit_crit_sum[u] >= 10.0f) ? 8 : ((unit_crit_sum[u] >= 4.0f) ? std::max(7, phase3_cap) : phase3_cap);
+            const int max_slot_k = 8;
             float wr_sum = 0.0f, wc_sum = 0.0f, w_sum = 0.0f;
             float cur_cost = 0.0f;
             float ur = r_pos[u], uc = c_pos[u];
@@ -2756,8 +2792,13 @@ EXPORT int32_t bridge_place_design(
             if (w_sum <= 1e-4f) continue;
             int rt = std::clamp(static_cast<int>(std::lround(wr_sum / w_sum)), 1, 109);
             int ct = std::clamp(static_cast<int>(std::lround(wc_sum / w_sum)), 1, 182);
+            bool cur_in_cls3 = (out_slot[u] >= 6);
+            bool u_crit = (unit_crit_sum[u] >= 1.5f);
+            bool cur_on_mux5 = (cfus[out_r[u] * 184 + out_c[u]].mux5_cnt > 0);
             int cur_dist = std::abs(rt - out_r[u]) + std::abs(ct - out_c[u]);
-            if (cur_dist <= 1) continue;
+            if (cur_dist <= 1 && !(u_crit && (cur_in_cls3 || cur_on_mux5))) continue;
+            if (u_crit && cur_in_cls3) cur_cost += 12.0f;
+            if (u_crit && cur_on_mux5) cur_cost += 10.0f;
 
             int cs = unit_cs[u];
             int u_luts = (unit_kind[u] == 7 || unit_sub[u] != 0) ? 1 : 0;
@@ -2777,6 +2818,7 @@ EXPORT int32_t bridge_place_design(
                         if (r == out_r[u] && c == out_c[u]) continue;
                         auto& st = cfus[r * 184 + c];
                         if (!st.valid || st.exclusive || st.used_cnt >= eff_cap) continue;
+                        if (u_crit && st.mux5_cnt > 0 && eff_cap <= 7) continue;
                         if (u_luts > 0 && eff_cap < 8) {
                             if (st.lut_cnt + u_luts > 5) continue;
                             if (st.mux5_cnt >= 1 && st.c60_cnt >= 3) continue;
@@ -2785,16 +2827,16 @@ EXPORT int32_t bridge_place_design(
                         bool shared_dom = false;
                         int new_c60 = st.c60_cnt;
                         if (cs < 0) {
-                            for (int s = 0; s < 8; ++s) if (!st.slot_used[s]) { cand_s = s; break; }
+                            for (int s = 0; s < max_slot_k; ++s) if (!st.slot_used[s]) { cand_s = s; break; }
                         } else {
                             new_c60 = c60_after_add(st, uc0, uc1);
-                            for (int k = 0; k < 8; ++k) {
+                            for (int k = 0; k < max_slot_k; ++k) {
                                 int s = slot_ord[k];
                                 if (!st.slot_used[s] && st.dom_cs[dom_of_slot(s)] == cs) { cand_s = s; shared_dom = true; break; }
                             }
                             if (cand_s >= 0 && new_c60 > 4) cand_s = -1;
                             if (cand_s < 0 && new_c60 <= 3) {
-                                for (int k = 0; k < 8; ++k) {
+                                for (int k = 0; k < max_slot_k; ++k) {
                                     int s = slot_ord[k];
                                     if (!st.slot_used[s] && st.dom_cs[dom_of_slot(s)] == -1) { cand_s = s; break; }
                                 }
@@ -2802,6 +2844,8 @@ EXPORT int32_t bridge_place_design(
                         }
                         if (cand_s < 0) continue;
                         float nc = shared_dom ? -0.35f : ((cs >= 0 && new_c60 == st.c60_cnt) ? -0.15f : 0.0f);
+                        if (u_crit && cand_s >= 6) nc += 12.0f;
+                        if (u_crit && st.mux5_cnt > 0) nc += 10.0f;
                         for (int32_t k = u_net_off[u]; k < u_net_off[u + 1]; ++k) {
                             int32_t e = u_nets[k];
                             int32_t b = pnet_offsets[e], en = pnet_offsets[e + 1];
@@ -2911,13 +2955,34 @@ EXPORT int32_t bridge_find_legal_slot(
     if (g_last_cfus.size() != 111 * 184 || u < 0 || !cand_r || !cand_c || !cand_s) return 0;
     int kind = unit_kind[u];
     if (kind != 5 && kind != 6 && kind != 7) return 0;
-    if (kind == 5 && unit_sub[u] != 5 && unit_sub[u] != 6) return 0;
+    if (kind == 5 && unit_sub[u] != 5 && unit_sub[u] != 6 && unit_sub[u] != 7) return 0;
     int orow = out_r[u], ocol = out_c[u];
     int rt = std::clamp<int>(target_r, 1, 109);
     int ct = std::clamp<int>(target_c, 1, 182);
 
     if (kind == 5) {
         int lvl_m = unit_sub[u];
+        if (lvl_m == 7) {
+            for (int rad = 0; rad <= max_rad; ++rad) {
+                for (int dr = -rad; dr <= rad; ++dr) {
+                    int r = rt + dr;
+                    if (r < 1 || r > 109) continue;
+                    int dc_abs = rad - std::abs(dr);
+                    for (int sc_i = 0; sc_i < (dc_abs == 0 ? 1 : 2); ++sc_i) {
+                        int c = ct + ((sc_i == 0) ? -dc_abs : dc_abs);
+                        if (c < 1 || c > 182 || (r == orow && c == ocol)) continue;
+                        const auto& st = g_last_cfus[r * 184 + c];
+                        if (st.valid == 2 && !st.exclusive && st.used_cnt == 0) {
+                            *cand_r = static_cast<int16_t>(r);
+                            *cand_c = static_cast<int16_t>(c);
+                            *cand_s = 3;
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
         int need_slots = (lvl_m == 5) ? 2 : 4;
         int32_t mc0 = -1, mc1 = -1;
         cfu_unit_c60_pair(unit_c60, u, mc0, mc1);
@@ -2938,13 +3003,16 @@ EXPORT int32_t bridge_find_legal_slot(
                         int s_found = -1;
                         if (lvl_m == 5) {
                             if (st.mux5_cnt > (cap_pass == 0 ? 0 : 1)) continue;
-                            const int cand_s0[4] = {6, 4, 2, 0};
-                            for (int s0 : cand_s0) {
+                            const int cand_s0[4] = {4, 2, 0, 6};
+                            int max_m5 = (cap_pass == 0) ? 3 : 4; // Pass 0 avoids slow CLS3 (slot 6)
+                            for (int mi = 0; mi < max_m5; ++mi) {
+                                int s0 = cand_s0[mi];
                                 if (!st.slot_used[s0] && !st.slot_used[s0 + 1]) { s_found = s0; break; }
                             }
                         } else {
-                            if (!st.slot_used[4] && !st.slot_used[5] && !st.slot_used[6] && !st.slot_used[7]) s_found = 5;
-                            else if (!st.slot_used[0] && !st.slot_used[1] && !st.slot_used[2] && !st.slot_used[3]) s_found = 1;
+                            if (cap_pass == 0 && st.mux5_cnt > 0) continue;
+                            if (!st.slot_used[0] && !st.slot_used[1] && !st.slot_used[2] && !st.slot_used[3]) s_found = 1;
+                            else if (!st.slot_used[4] && !st.slot_used[5] && !st.slot_used[6] && !st.slot_used[7]) s_found = 5;
                         }
                         if (s_found >= 0) {
                             *cand_r = static_cast<int16_t>(r);
@@ -2963,11 +3031,12 @@ EXPORT int32_t bridge_find_legal_slot(
     int u_luts = (kind == 7 || unit_sub[u] != 0) ? 1 : 0;
     int32_t uc0 = -1, uc1 = -1;
     if (cs >= 0) cfu_unit_c60_pair(unit_c60, u, uc0, uc1);
-    const int share_order[8] = {4, 5, 6, 7, 0, 1, 2, 3};
+    const int share_order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     const int new_order[8]   = {0, 1, 2, 3, 4, 5, 6, 7};
 
     for (int cap_pass = 0; cap_pass < 2; ++cap_pass) {
         int eff_cap = (cap_pass == 0) ? 6 : 7;
+        int max_k = (cap_pass == 0) ? 6 : 8; // Pass 0 strictly avoids slow CLS3 (slots 6..7) & mux5 tiles
         for (int rad = 0; rad <= max_rad; ++rad) {
             for (int dr = -rad; dr <= rad; ++dr) {
                 int r = rt + dr;
@@ -2986,19 +3055,19 @@ EXPORT int32_t bridge_find_legal_slot(
                     }
                     int s_found = -1;
                     if (cs < 0) {
-                        for (int s = 0; s < 8; ++s) {
+                        for (int s = 0; s < max_k; ++s) {
                             if (!st.slot_used[s]) { s_found = s; break; }
                         }
                     } else {
                         int new_c60 = cfu_c60_after_add(st, uc0, uc1);
                         if (new_c60 <= 4) {
-                            for (int k = 0; k < 8; ++k) {
+                            for (int k = 0; k < max_k; ++k) {
                                 int s = share_order[k];
                                 if (!st.slot_used[s] && st.dom_cs[dom_of_slot(s)] == cs) { s_found = s; break; }
                             }
                         }
                         if (s_found < 0 && new_c60 <= 3) {
-                            for (int k = 0; k < 8; ++k) {
+                            for (int k = 0; k < max_k; ++k) {
                                 int s = new_order[k];
                                 if (!st.slot_used[s] && st.dom_cs[dom_of_slot(s)] == -1) { s_found = s; break; }
                             }
@@ -3041,6 +3110,28 @@ EXPORT int32_t bridge_commit_unit_move(
 
     if (kind == 5) {
         int lvl_m = unit_sub[u];
+        if (lvl_m == 7) {
+            if (!ost.exclusive || nst.valid != 2 || nst.exclusive || nst.used_cnt != 0) return 0;
+            for (int k = 0; k < 8; ++k) {
+                if (!ost.slot_used[k] || ost.slot_unit[k] != u) return 0;
+            }
+            ost.exclusive = 0;
+            ost.used_cnt = 0;
+            for (int k = 0; k < 8; ++k) {
+                ost.slot_used[k] = 0;
+                ost.slot_unit[k] = -1;
+            }
+            nst.exclusive = 1;
+            nst.used_cnt = 8;
+            for (int k = 0; k < 8; ++k) {
+                nst.slot_used[k] = 1;
+                nst.slot_unit[k] = u;
+            }
+            out_r[u] = static_cast<int16_t>(nr);
+            out_c[u] = static_cast<int16_t>(nc);
+            out_slot[u] = 3;
+            return 1;
+        }
         if (lvl_m != 5 && lvl_m != 6) return 0;
         int need_slots = (lvl_m == 5) ? 2 : 4;
         int obase = (lvl_m == 5) ? osl : ((osl == 5) ? 4 : 0);
@@ -3127,6 +3218,23 @@ struct PQEntry {
 };
 
 } // namespace
+
+EXPORT void bridge_set_hclk_slots(
+    const int32_t* node_ids,
+    const uint8_t* slot_ranks,
+    int32_t count
+) {
+    int32_t N = static_cast<int32_t>(g_state.id_to_ptr.size());
+    if (N <= 0) return;
+    g_state.hclk_slot_rank.assign(static_cast<size_t>(N), 0U);
+    if (!node_ids || !slot_ranks || count <= 0) return;
+    for (int32_t i = 0; i < count; ++i) {
+        int32_t id = node_ids[i];
+        if (id >= 0 && id < N) {
+            g_state.hclk_slot_rank[static_cast<size_t>(id)] = slot_ranks[i];
+        }
+    }
+}
 
 EXPORT int32_t bridge_route_design(
     int32_t num_nets,
@@ -3615,7 +3723,7 @@ EXPORT int32_t bridge_route_design(
         }
     }
 
-    auto route_single_net = [&](int32_t e, float pres_fac, bool allow_clock_nodes) -> bool {
+    auto route_single_net = [&](int32_t e, float pres_fac, bool allow_clock_nodes, bool polish_clean = false) -> bool {
         uint64_t my_net = net_ptrs[e];
         int32_t flags = net_flags[e];
         float crit = net_crit[e];
@@ -3624,7 +3732,7 @@ EXPORT int32_t bridge_route_design(
 
         auto& tree = net_trees[e];
         std::vector<std::pair<int32_t, int32_t>> old_tree;
-        if (flags == 0 && !allow_clock_nodes && num_sinks >= 2 && !tree.empty()) {
+        if (flags == 0 && !allow_clock_nodes && !polish_clean && num_sinks >= 2 && !tree.empty()) {
             old_tree = std::move(tree);
         }
         tree.clear();
@@ -3845,7 +3953,18 @@ EXPORT int32_t bridge_route_design(
             int32_t fallback_asym_cmux = -1;
             int32_t fallback_half_cmux = -1;
             bool is_asym_gb_root = false;
-            if (core_clk_sinks >= 2) {
+            bool need_cmux_spine = (core_clk_sinks >= 2) && (pres_fac < 120.0f || core_clk_sinks >= 64);
+            if (!need_cmux_spine && num_sinks >= 2) {
+                int16_t sc0 = g_state.eff_c[src_ids[src_b]];
+                for (int32_t si = sb; si < se; ++si) {
+                    int32_t sk = snk_ids[si];
+                    if (sk >= 0 && sk < N && std::abs(g_state.eff_c[sk] - sc0) > 80) {
+                        need_cmux_spine = true;
+                        break;
+                    }
+                }
+            }
+            if (need_cmux_spine) {
                 // Step A1: Prefer one of the 12 True Full-Chip Symmetric GT Center Spine roots
                 // (r == -1 && c == -1 && fo == 2 && idx in 291..302), which branch symmetrically via GT (291->293->269..276)
                 // into BOTH Top Half (-1, -2) and Bottom Half (-2, -1) for all CFU, BSRAM, and DSP clock pins (~0.002ns skew)!
@@ -3891,7 +4010,7 @@ EXPORT int32_t bridge_route_design(
                         }
                         float sc = (hot[v].occ == 0)
                             ? ((0.03f + g_state.setup_ns[v]) * (1.0f + 0.5f * (hot[v].hist_cost - 1.0f)))
-                            : ((0.08f + g_state.setup_ns[v]) * (1.0f + hot[v].occ * pres_fac) * hot[v].hist_cost);
+                            : ((0.50f + g_state.setup_ns[v]) * (1.0f + 4.0f * hot[v].occ * pres_fac) * hot[v].hist_cost);
                         float ng = cur.g + sc;
                         if (hot[v].vis_stamp != st_stem || ng < hot[v].best_g - 1e-6f) {
                             hot[v].vis_stamp = st_stem;
@@ -3934,9 +4053,118 @@ EXPORT int32_t bridge_route_design(
                         chosen_cmux_root = -1;
                     }
                 }
+            } else if (num_sinks >= 2) {
+                // Step A2: Multi-bank HCLK symmetry (GW5AST-138 DDR3 / wide HSIO clocks spanning paired border banks,
+                // e.g. Bank 6 + Bank 7 on Left, Bank 2 + Bank 3 on Right, Bank 4 + Bank 5 on Bottom).
+                // When a border PLL (e.g. PLL_L[0] in Bank 7) directly drives HCLK sinks across BOTH paired banks,
+                // taking the short intra-bank bypass into the local bank while routing the remote bank through the
+                // inter-bank HCLK bridge (-3,-3,*) introduces ~6 HCLK stages of inter-bank skew and breaks DDR3
+                // calibration on silicon. Route to the symmetric (-3,-3,*) inter-bank bridge first and mark the
+                // upstream stem as stem_only so both banks branch symmetrically from the bridge with zero skew.
+                bool has_l_top = false, has_l_bot = false;
+                bool has_r_top = false, has_r_bot = false;
+                bool has_b_lhs = false, has_b_rhs = false;
+                for (int32_t si = sb; si < se; ++si) {
+                    int32_t sk = snk_ids[si];
+                    if (sk < 0 || sk >= N) continue;
+                    const auto& msk = g_state.meta[sk];
+                    if ((msk.c == 0 && msk.r >= 1 && msk.r <= 54) || (msk.r == -1 && msk.c == 0)) has_l_top = true;
+                    if ((msk.c == 0 && msk.r >= 55 && msk.r <= 110) || (msk.r == -2 && msk.c == 0)) has_l_bot = true;
+                    if (msk.c == 183 && msk.r >= 1 && msk.r <= 54) has_r_top = true;
+                    if (msk.c == 183 && msk.r >= 55 && msk.r <= 110) has_r_bot = true;
+                    if (msk.r == 110 && msk.c >= 1 && msk.c <= 91) has_b_lhs = true;
+                    if (msk.r == 110 && msk.c >= 92 && msk.c <= 182) has_b_rhs = true;
+                }
+                bool multi_hclk_bank = (has_l_top && has_l_bot) || (has_r_top && has_r_bot) || (has_b_lhs && has_b_rhs);
+                if (multi_hclk_bank) {
+                    auto is_sym_hclk_bridge = [&](int32_t u) -> bool {
+                        const auto& mu = g_state.meta[u];
+                        if (mu.r != -3 || mu.c != -3 || hot[u].occ != 0) return false;
+                        int16_t b0r = 0, b0c = 0;
+                        int distinct_banks = 0;
+                        int32_t ub = g_state.row_ptr[u], ue = g_state.row_ptr[u + 1];
+                        for (int32_t ei = ub; ei < ue; ++ei) {
+                            const auto& mv = g_state.meta[g_state.col_idx[ei]];
+                            if (mv.r >= 0 || (mv.r == -3 && mv.c == -3)) continue;
+                            if (distinct_banks == 0) {
+                                b0r = mv.r; b0c = mv.c; distinct_banks = 1;
+                            } else if (mv.r != b0r || mv.c != b0c) {
+                                distinct_banks = 2;
+                                break;
+                            }
+                        }
+                        return distinct_banks >= 2;
+                    };
+                    int32_t chosen_hclk_bridge = -1;
+                    int32_t st_hb = bump_stamp();
+                    pq_storage.clear();
+                    for (int32_t tn : tree_nodes) {
+                        if (g_state.meta[tn].fanout_cnt <= 0) continue;
+                        hot[tn].vis_stamp = st_hb;
+                        hot[tn].best_g = 0.0f;
+                        pred[tn] = -1;
+                        push_pq({0.0f, 0.0f, tn});
+                    }
+                    while (!pq_storage.empty()) {
+                        PQEntry cur = pop_pq();
+                        if (hot[cur.u].closed_stamp == st_hb) continue;
+                        hot[cur.u].closed_stamp = st_hb;
+                        if (is_sym_hclk_bridge(cur.u)) {
+                            chosen_hclk_bridge = cur.u;
+                            break;
+                        }
+                        int32_t beg = g_state.row_ptr[cur.u], end = g_state.row_ptr[cur.u + 1];
+                        for (int32_t ei = beg; ei < end; ++ei) {
+                            int32_t v = g_state.col_idx[ei];
+                            if (hot[v].closed_stamp == st_hb) continue;
+                            if (is_tie_root[v] || is_fixed_root[v]) continue;
+                            uint64_t po = pin_owner[v];
+                            if (po != 0ULL && po != my_net) continue;
+                            const auto& mv = g_state.meta[v];
+                            if (mv.r >= 0) continue; // Dedicated border/HCLK/bridge resources only
+                            if (is_cmux_dcs_node(mv.r, mv.c, mv.idx) && po != my_net) continue;
+                            float sc = (hot[v].occ == 0)
+                                ? ((0.03f + g_state.setup_ns[v]) * (1.0f + 0.5f * (hot[v].hist_cost - 1.0f)))
+                                : ((0.50f + g_state.setup_ns[v]) * (1.0f + 4.0f * hot[v].occ * pres_fac) * hot[v].hist_cost);
+                            if (mv.r == -1 && mv.c == -1) sc += 0.50f; // Prefer direct PLL->HCLK->bridge over GCLK detour
+                            float ng = cur.g + sc;
+                            if (hot[v].vis_stamp != st_hb || ng < hot[v].best_g - 1e-6f) {
+                                hot[v].vis_stamp = st_hb;
+                                hot[v].best_g = ng;
+                                pred[v] = cur.u;
+                                push_pq({ng, ng, v});
+                            }
+                        }
+                    }
+                    if (chosen_hclk_bridge >= 0 && in_tree_stamp[chosen_hclk_bridge] != ts) {
+                        std::vector<int32_t> stem_br;
+                        int32_t cur = chosen_hclk_bridge;
+                        while (cur != -1 && in_tree_stamp[cur] != ts) {
+                            stem_br.push_back(cur);
+                            cur = pred[cur];
+                        }
+                        if (cur != -1) {
+                            for (int32_t orig_tn : tree_nodes) {
+                                stem_only_stamp[orig_tn] = ts;
+                            }
+                            std::reverse(stem_br.begin(), stem_br.end());
+                            for (size_t k = 0; k < stem_br.size(); ++k) {
+                                int32_t node = stem_br[k];
+                                int32_t par = (k == 0) ? cur : stem_br[k - 1];
+                                in_tree_stamp[node] = ts;
+                                if (k + 1 < stem_br.size()) {
+                                    stem_only_stamp[node] = ts;
+                                }
+                                tree_nodes.push_back(node);
+                                tree.push_back({node, par});
+                            }
+                            chosen_cmux_root = chosen_hclk_bridge;
+                        }
+                    }
+                }
             }
 
-            int start_pass = (core_clk_sinks >= 2 && chosen_cmux_root >= 0) ? 0 : 1;
+            int start_pass = (core_clk_sinks >= 2 && chosen_cmux_root >= 0 && (core_clk_sinks >= 64 || pres_fac < 35.0f)) ? 0 : 1;
             for (int pass = start_pass; pass <= 4; ++pass) {
                 int32_t tgs = bump_tgt_stamp();
                 int32_t rem = 0;
@@ -4034,11 +4262,15 @@ EXPORT int32_t bridge_route_design(
                             }
                         }
                         float sc;
+                        uint8_t hslot = (static_cast<size_t>(v) < g_state.hclk_slot_rank.size()) ? g_state.hclk_slot_rank[static_cast<size_t>(v)] : 0U;
                         if (hot[v].occ == 0) {
                             sc = (0.04f + g_state.setup_ns[v]) * (1.0f + (hot[v].hist_cost - 1.0f) * (1.0f - 0.5f * crit));
                             if (pass == 0 && ((mv.r == -1 && mv.c == -2) || (mv.r == -2 && mv.c == -1)) && mv.idx >= 285 && mv.idx <= 308) {
                                 int slot = (mv.idx - 285) % 6;
                                 sc += 0.18f * static_cast<float>(slot); // Share 1 DHCEN spine per quadrant before opening extra slots
+                            }
+                            if (hslot > 1U) {
+                                sc += 1.50f * static_cast<float>(hslot - 1U); // Share HCLK0 per bank before opening HCLK1..3
                             }
                             if (pass == 0 && mv.r >= 1 && mv.r <= 109 && (mv.idx == 291 || mv.idx == 292) && !(mu.r >= 1 && mu.r <= 109 && (mu.idx == 291 || mu.idx == 292))) {
                                 sc += 0.25f; // Encourage reusing GT column trunks within the 4-column tap span
@@ -4047,6 +4279,9 @@ EXPORT int32_t bridge_route_design(
                             sc = (0.06f + g_state.setup_ns[v]) * (1.0f + hot[v].occ * pres_fac) * hot[v].hist_cost;
                             if (pass == 0 && ((mv.r == -1 && mv.c == -2) || (mv.r == -2 && mv.c == -1)) && mv.idx >= 285 && mv.idx <= 308) {
                                 sc += 1.50f * static_cast<float>(hot[v].occ); // Separate clocks pick distinct free quadrant slots on iter 0
+                            }
+                            if (hslot >= 1U) {
+                                sc += 4.00f * static_cast<float>(hot[v].occ); // Separate HCLK clocks pick distinct free HCLK0..3 trunks
                             }
                         }
                         float ng = cur.g + sc;
@@ -4165,7 +4400,7 @@ EXPORT int32_t bridge_route_design(
             int32_t ov = hot[v].occ;
             float p_cost = (ov > 0) ? (1.0f + pres_fac * static_cast<float>(ov)) : 1.0f;
             float hv_raw = hot[v].hist_cost;
-            float h_v = (ov == 0 && c_crit >= 0.86f) ? (1.0f + 0.25f * (hv_raw - 1.0f)) : hv_raw;
+            float h_v = polish_clean ? 1.0f : ((ov == 0 && c_crit >= 0.86f) ? (1.0f + 0.25f * (hv_raw - 1.0f)) : hv_raw);
             float cong_cost = e_base * h_v * p_cost;
             return c_crit * e_tdel + (1.0f - c_crit) * cong_cost;
         };
@@ -4198,6 +4433,7 @@ EXPORT int32_t bridge_route_design(
             );
         };
         auto is_legal_node = [&](int32_t v) -> bool {
+            if (polish_clean && !is_tie_root[v] && hot[v].occ > 0) return false;
             uint8_t nf = node_fast_flags[v];
             if ((nf & 0x7CU) == 0U) return true; // 99.5% fast single-byte path!
             if (nf & 0x40U) {
@@ -4310,8 +4546,8 @@ EXPORT int32_t bridge_route_design(
             float sk_c = sk_info.sk_c;
             float req_min_del = sk_info.req_min_del;
             if (in_tree_stamp[sk] == ts) continue;
-            c_crit = (sk_c >= 0.92f) ? std::min(sk_c, 0.985f) : std::min(sk_c, 0.96f);
-            float up_w = (sk_c >= 0.92f) ? 0.97f : ((sk_c >= 0.55f) ? std::min(sk_c, 0.92f) : std::max(0.32f, 0.75f * sk_c));
+            c_crit = polish_clean ? 0.992f : ((sk_c >= 0.92f) ? std::min(sk_c, 0.985f) : std::min(sk_c, 0.96f));
+            float up_w = polish_clean ? 0.985f : ((sk_c >= 0.92f) ? 0.97f : ((sk_c >= 0.55f) ? std::min(sk_c, 0.92f) : std::max(0.32f, 0.75f * sk_c)));
             int16_t dst_r = g_state.eff_r[sk];
             int16_t dst_c = g_state.eff_c[sk];
             int direct_dr = std::min<int>(std::abs(dst_r - s0_r), 110);
@@ -4372,11 +4608,16 @@ EXPORT int32_t bridge_route_design(
                 }
                 if (direct_tree_u >= 0 && direct_cost < 0.75f) {
                     bool clean_sc = true;
+                    int32_t max_sc_occ = 0;
                     for (int32_t chk = direct_rev_v; chk != -1; chk = rev_pred[chk]) {
-                        if (in_tree_stamp[chk] != ts && hot[chk].occ > 0) { clean_sc = false; break; }
+                        if (in_tree_stamp[chk] != ts && hot[chk].occ > 0) {
+                            clean_sc = false;
+                            if (hot[chk].occ > max_sc_occ) max_sc_occ = hot[chk].occ;
+                        }
                         if (chk == sk) break;
                     }
-                    if (clean_sc) {
+                    bool allow_crit_contest = (!clean_sc && sk_c >= 0.85f && pres_fac < 4.0f && direct_cost < 0.35f && max_sc_occ <= 1);
+                    if (clean_sc || allow_crit_contest) {
                         int32_t p_cur = direct_tree_u;
                         int32_t nxt = direct_rev_v;
                         while (nxt != -1) {
@@ -4723,9 +4964,10 @@ EXPORT int32_t bridge_route_design(
                                         if (vr < bb_r0 || vr > bb_r1 || vc < bb_c0 || vc > bb_c1) continue;
                                     }
                                     int32_t ov = hv.occ;
+                                    if (polish_clean && ov > 0 && !is_tie_root[v]) continue;
                                     float p_cost = (ov > 0) ? (1.0f + pres_fac * static_cast<float>(ov)) : 1.0f;
                                     float hv_raw = hv.hist_cost;
-                                    float h_v = (ov == 0 && high_crit) ? (1.0f + 0.25f * (hv_raw - 1.0f)) : hv_raw;
+                                    float h_v = polish_clean ? 1.0f : ((ov == 0 && high_crit) ? (1.0f + 0.25f * (hv_raw - 1.0f)) : hv_raw);
                                     float ecost = c_crit * fwd_e_tdel[idx_e] + om_crit * (fwd_e_base[idx_e] * h_v * p_cost);
                                     float ng = cur.g + ecost;
                                     if (hv.vis_stamp != st || ng < hv.best_g - 1e-6f) {
@@ -4834,7 +5076,11 @@ EXPORT int32_t bridge_route_design(
                                 break;
                             }
                         }
-                        if (chosen_path.empty() || (cand_clean && !chosen_clean) || (cand_clean == chosen_clean && best_meet_cost < chosen_cost)) {
+                        bool prefer_clean = polish_clean || !(sk_c >= 0.80f && pres_fac < 6.0f);
+                        bool take_cand = chosen_path.empty()
+                            || (prefer_clean && cand_clean && !chosen_clean)
+                            || ((!prefer_clean || cand_clean == chosen_clean) && best_meet_cost < chosen_cost);
+                        if (take_cand) {
                             chosen_path = std::move(cand_path);
                             chosen_cost = best_meet_cost;
                             chosen_clean = cand_clean;
@@ -4842,11 +5088,13 @@ EXPORT int32_t bridge_route_design(
                     }
                 }
                 if (!chosen_path.empty()) {
-                    int max_esc_tier = (pres_fac >= 25.0f) ? 3 : ((pres_fac >= 4.0f) ? 2 : ((pres_fac >= 1.2f) ? 1 : 0));
-                    if (chosen_clean || tier >= max_esc_tier) {
+                    bool crit_accept_contested = (!polish_clean && sk_c >= 0.80f && pres_fac < 6.0f);
+                    int max_esc_tier = polish_clean ? 1 : ((pres_fac >= 25.0f) ? 3 : ((pres_fac >= 4.0f) ? 2 : ((pres_fac >= 1.2f) ? 1 : 0)));
+                    if (chosen_clean || crit_accept_contested || tier >= max_esc_tier) {
                         break;
                     }
                 }
+                if (polish_clean && tier >= 1) return false;
                 prev_tier_exhausted = tier_exhausted;
                 if (tier == 3) {
                     std::fprintf(stdout, "[ownpr-router] SIG TIER3 EXHAUSTED pops=%d fwd_empty=%d rev_empty=%d seeds=%zu\n",
@@ -5032,7 +5280,7 @@ EXPORT int32_t bridge_route_design(
 
     if (!clk_nets.empty()) {
         float c_pres = 2.0f;
-        for (int cit = 0; cit < 20; ++cit) {
+        for (int cit = 0; cit < 40; ++cit) {
             if (cit == 0) {
                 for (int32_t e : clk_nets) {
                     if (!route_single_net(e, c_pres, true)) return -(1000 + e);
@@ -5050,7 +5298,7 @@ EXPORT int32_t bridge_route_design(
                     bool bad = false;
                     for (const auto& pr : net_trees[e]) {
                         if (!is_tie_root[pr.first] && hot[pr.first].occ > 1) {
-                            hot[pr.first].hist_cost += 1.0f;
+                            hot[pr.first].hist_cost += 1.5f;
                             bad = true;
                         }
                     }
@@ -5060,7 +5308,7 @@ EXPORT int32_t bridge_route_design(
                         commit_tree(e);
                     }
                 }
-                c_pres *= 1.8f;
+                c_pres = std::min(c_pres * 1.65f, 1e6f);
             }
         }
         size_t tot_clk_nodes = 0;
@@ -5068,7 +5316,13 @@ EXPORT int32_t bridge_route_design(
             tot_clk_nodes += net_trees[e].size();
             for (const auto& pr : net_trees[e]) {
                 if (!is_tie_root[pr.first]) {
-                    if (hot[pr.first].occ > 1) return -200; // Unresolved clock conflict
+                    if (hot[pr.first].occ > 1) {
+                        const auto& mc = g_state.meta[pr.first];
+                        std::fprintf(stdout, "[ownpr-clk-conflict] e=%d sinks=%d node=%d (%d,%d,%d) occ=%d\n",
+                                     e, snk_offsets[e + 1] - snk_offsets[e], pr.first, mc.r, mc.c, mc.idx, hot[pr.first].occ);
+                        std::fflush(stdout);
+                        return -200; // Unresolved clock conflict
+                    }
                     clock_locked[pr.first] = 1;
                     node_fast_flags[pr.first] |= 0x10U;
                 }
@@ -5221,6 +5475,94 @@ EXPORT int32_t bridge_route_design(
 
     g_state.last_route_iters = it_done;
     g_state.last_overused = overused;
+
+    // Post-Convergence Strictly-Clean Critical-Net Polish:
+    // Re-route detoured high-criticality nets on now-free (occ == 0) tracks ignoring stale hist_cost.
+    if (overused == 0) {
+        auto t_pol0 = std::chrono::steady_clock::now();
+        int32_t pol_improved = 0;
+        float pol_saved_ns = 0.0f;
+        auto eval_tree_crit_max = [&](int32_t e, const std::vector<std::pair<int32_t, int32_t>>& tr, float& out_detour, float& out_sc) -> float {
+            int32_t st_p = bump_stamp();
+            for (const auto& pr : tr) {
+                int32_t nd = pr.first, par = pr.second;
+                if (par < 0) {
+                    hot[nd].vis_stamp = st_p;
+                    hot[nd].best_g = 0.0f;
+                } else if (hot[par].vis_stamp == st_p) {
+                    hot[nd].vis_stamp = st_p;
+                    hot[nd].best_g = hot[par].best_g + g_state.setup_ns[nd];
+                }
+            }
+            int32_t s0 = src_ids[src_offsets[e]];
+            int16_t s0_r = g_state.eff_r[s0], s0_c = g_state.eff_c[s0];
+            float mx = 0.0f, mx_det = 0.0f, mx_sc = 0.0f;
+            int32_t sb = snk_offsets[e], se = snk_offsets[e + 1];
+            for (int32_t si = sb; si < se; ++si) {
+                int32_t sk = snk_ids[si];
+                if (sk < 0 || sk >= N || hot[sk].vis_stamp != st_p) continue;
+                float sc = snk_crit ? snk_crit[si] : net_crit[e];
+                if (sc < 0.85f) continue;
+                float d = hot[sk].best_g;
+                if (d > mx) mx = d;
+                int dr = std::min<int>(std::abs(g_state.eff_r[sk] - s0_r), 110);
+                int dc = std::min<int>(std::abs(g_state.eff_c[sk] - s0_c), 183);
+                float det = d - look_tdel[dr][dc];
+                if (det > mx_det) { mx_det = det; mx_sc = sc; }
+            }
+            out_detour = mx_det;
+            out_sc = mx_sc;
+            return mx;
+        };
+        for (int pol_pass = 0; pol_pass < 2; ++pol_pass) {
+            std::vector<std::pair<float, int32_t>> cand_pol;
+            for (int32_t e : sig_nets) {
+                if ((net_flags[e] & 7) != 0 || net_crit[e] < 0.86f) continue;
+                int32_t ns = snk_offsets[e + 1] - snk_offsets[e];
+                if (ns <= 0 || ns > 128) continue;
+                float det = 0.0f, sc = 0.0f;
+                eval_tree_crit_max(e, net_trees[e], det, sc);
+                if (det > 0.12f) cand_pol.emplace_back(-(sc * det), e);
+            }
+            if (cand_pol.empty()) break;
+            std::sort(cand_pol.begin(), cand_pol.end());
+            if (cand_pol.size() > 600) cand_pol.resize(600);
+            int32_t pass_imp = 0;
+            for (const auto& [_, e] : cand_pol) {
+                float old_det = 0.0f, old_sc = 0.0f;
+                float old_mx = eval_tree_crit_max(e, net_trees[e], old_det, old_sc);
+                std::vector<std::pair<int32_t, int32_t>> saved_tr = net_trees[e];
+                ripup_tree(e);
+                bool ok_pol = route_single_net(e, 1e6f, false, true);
+                if (ok_pol) {
+                    for (const auto& pr : net_trees[e]) {
+                        if (!is_tie_root[pr.first] && hot[pr.first].occ > 0) { ok_pol = false; break; }
+                    }
+                }
+                if (ok_pol) {
+                    float new_det = 0.0f, new_sc = 0.0f;
+                    float new_mx = eval_tree_crit_max(e, net_trees[e], new_det, new_sc);
+                    if (new_mx < old_mx - 0.015f) {
+                        commit_tree(e);
+                        ++pass_imp;
+                        ++pol_improved;
+                        pol_saved_ns += (old_mx - new_mx);
+                        continue;
+                    }
+                }
+                net_trees[e] = std::move(saved_tr);
+                commit_tree(e);
+            }
+            if (pass_imp == 0) break;
+        }
+        if (pol_improved > 0) {
+            double sec_pol = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pol0).count();
+            std::fprintf(stdout, "[ownpr-polish] Cleanly improved %d detoured critical net(s) (total saved=%.2fns) in %.2fs\n",
+                         pol_improved, pol_saved_ns, sec_pol);
+            std::fflush(stdout);
+        }
+    }
+
     if (stat_hold_padded > 0) {
         std::fprintf(stdout, "[ownpr-hold-pad] Applied clean hold-skew waypoint padding %d times across routing iterations\n", stat_hold_padded);
         std::fflush(stdout);

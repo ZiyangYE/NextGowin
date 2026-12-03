@@ -2756,6 +2756,10 @@ std::pair<std::string, JsonValue> gw5a_dsp_prepare(std::string_view text) {
 
         int aa = aw + (sa ? 0 : 1);
         int bb = bw + (sb ? 0 : 1);
+        // Unregistered combinational hard DSPs pay ~1.8ns cell + ~1.4ns DSP-stripe routing.
+        // Keep tiny combinational multipliers (e.g. N*1, N*2, N*3 or <=6x6) in fabric LUTs so
+        // ABC9 can constant-fold or collapse them directly into adjacent logic cones.
+        if (std::min(aw, bw) <= 3 || (aw * bw) <= 36) continue;
         std::string kind;
         int pa = 0, pb = 0;
         bool swap_ab = false;
@@ -3021,8 +3025,9 @@ std::pair<RtlilDesign, JsonValue> lower_carry_only_chains(const RtlilDesign& sou
                     bad_mode_or_keep = true;
                 }
             }
-            if (sum_used || bad_mode_or_keep) continue;
-            if (static_cast<int>(chain.size()) > max_chain_len) {
+            if (bad_mode_or_keep) continue;
+            int eff_limit = sum_used ? std::min(max_chain_len, 8) : max_chain_len;
+            if (static_cast<int>(chain.size()) > eff_limit) {
                 ++preserved_wide_chains;
                 preserved_wide_alus += static_cast<int64_t>(chain.size());
                 continue;
@@ -3037,6 +3042,8 @@ std::pair<RtlilDesign, JsonValue> lower_carry_only_chains(const RtlilDesign& sou
                 SigBit i1 = ac.connections.at("I1")[0];
                 SigBit cin = ac.connections.at("CIN")[0];
                 SigBit cout = ac.connections.at("COUT")[0];
+                SigBit sum_b = (ac.connections.contains("SUM") && !ac.connections.at("SUM").empty())
+                    ? ac.connections.at("SUM")[0] : -1;
 
                 SigBit x = make_gate(n + "_ng_xor", "$_XOR_", {{"A", i0}, {"B", i1}}, std::nullopt);
                 SigBit ctrl = (mode == 0) ? SIG_1 : ((mode == 1) ? SIG_0 : ac.connections.at("I3")[0]);
@@ -3046,7 +3053,12 @@ std::pair<RtlilDesign, JsonValue> lower_carry_only_chains(const RtlilDesign& sou
                     SigBit inv = make_gate(n + "_ng_ctrl", "$_NOT_", {{"A", ctrl}}, std::nullopt);
                     x = make_gate(n + "_ng_sel", "$_XOR_", {{"A", x}, {"B", inv}}, std::nullopt);
                 }
-                make_gate(n + "_ng_carry", "$_MUX_", {{"A", i0}, {"B", cin}, {"S", x}}, cout);
+                if (cout >= 0 && (loads[cout] > 0 || child.count(n))) {
+                    make_gate(n + "_ng_carry", "$_MUX_", {{"A", i0}, {"B", cin}, {"S", x}}, cout);
+                }
+                if (sum_b >= 0 && loads[sum_b] > 0) {
+                    make_gate(n + "_ng_sum", "$_XOR_", {{"A", x}, {"B", cin}}, sum_b);
+                }
                 m.cells.erase(n);
             }
             alu_removed += static_cast<int64_t>(chain.size());
