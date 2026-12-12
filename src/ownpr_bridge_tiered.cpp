@@ -4400,7 +4400,7 @@ EXPORT int32_t bridge_route_design(
             int32_t ov = hot[v].occ;
             float p_cost = (ov > 0) ? (1.0f + pres_fac * static_cast<float>(ov)) : 1.0f;
             float hv_raw = hot[v].hist_cost;
-            float h_v = polish_clean ? 1.0f : ((ov == 0 && c_crit >= 0.86f) ? (1.0f + 0.25f * (hv_raw - 1.0f)) : hv_raw);
+            float h_v = polish_clean ? 1.0f : ((ov == 0 && c_crit >= 0.86f && hv_raw < 10.0f) ? (1.0f + 0.25f * (hv_raw - 1.0f)) : hv_raw);
             float cong_cost = e_base * h_v * p_cost;
             return c_crit * e_tdel + (1.0f - c_crit) * cong_cost;
         };
@@ -4473,7 +4473,7 @@ EXPORT int32_t bridge_route_design(
                         int dc_s = std::min<int>(std::abs(g_state.eff_c[nd] - s0_c), 183);
                         float ideal_g = look_tdel[dr_s][dc_s];
                         float det_tol = (sinf.sk_c >= 0.90f) ? 0.16f : ((sinf.sk_c >= 0.75f) ? 0.28f : 0.45f);
-                        bool slow_crit = (sinf.sk_c >= 0.65f && hot[nd].best_g > ideal_g + det_tol);
+                        bool slow_crit = (pres_fac < 80.0f && sinf.sk_c >= 0.65f && hot[nd].best_g > ideal_g + det_tol);
                         bool short_hold = (sinf.req_min_del > 0.0f && hot[nd].best_g < sinf.req_min_del);
                         if (!slow_crit && !short_hold) {
                             keep_flag[i] = 1;
@@ -4643,7 +4643,8 @@ EXPORT int32_t bridge_route_design(
             bool chosen_clean = false;
             bool prev_tier_exhausted = false;
 
-            for (int tier = 0; tier < 4; ++tier) {
+            const int max_tier = polish_clean ? 1 : 4;
+            for (int tier = 0; tier < max_tier; ++tier) {
                 bool tier_exhausted = false;
                 allow_global_spine = allow_clock_nodes || (tier == 3 && prev_tier_exhausted);
                 refresh_disallow_mask();
@@ -4750,10 +4751,11 @@ EXPORT int32_t bridge_route_design(
                     int dc = std::min<int>(std::abs(c1 - c2), 183);
                     return astar_fac * (c_crit * look_tdel[dr][dc] + (1.0f - c_crit) * look_base[dr][dc]);
                 };
-                int max_pops = (tier == 0) ? ((sk_c >= 0.86f) ? 16000 : ((pres_fac >= 1.5f) ? 5000 : 2500))
+                int max_pops = polish_clean ? 8000
+                             : ((tier == 0) ? ((sk_c >= 0.86f) ? 16000 : ((pres_fac >= 1.5f) ? 5000 : 2500))
                              : ((tier == 1) ? 16000
                              : ((tier == 2) ? 40000
-                             : (chosen_path.empty() ? (2 * N + 2) : 180000)));
+                             : (chosen_path.empty() ? (2 * N + 2) : 180000))));
                 int post_meet_limit = (tier == 0) ? ((sk_c >= 0.86f) ? 420 : ((sk_c >= 0.75f) ? 160 : 48)) : 64;
 
                 if (tier == 1) ++stat_tier2;
@@ -4967,7 +4969,7 @@ EXPORT int32_t bridge_route_design(
                                     if (polish_clean && ov > 0 && !is_tie_root[v]) continue;
                                     float p_cost = (ov > 0) ? (1.0f + pres_fac * static_cast<float>(ov)) : 1.0f;
                                     float hv_raw = hv.hist_cost;
-                                    float h_v = polish_clean ? 1.0f : ((ov == 0 && high_crit) ? (1.0f + 0.25f * (hv_raw - 1.0f)) : hv_raw);
+                                    float h_v = polish_clean ? 1.0f : ((ov == 0 && high_crit && hv_raw < 10.0f) ? (1.0f + 0.25f * (hv_raw - 1.0f)) : hv_raw);
                                     float ecost = c_crit * fwd_e_tdel[idx_e] + om_crit * (fwd_e_base[idx_e] * h_v * p_cost);
                                     float ng = cur.g + ecost;
                                     if (hv.vis_stamp != st || ng < hv.best_g - 1e-6f) {
@@ -5410,12 +5412,23 @@ EXPORT int32_t bridge_route_design(
                 }
                 if (touch) rip_list.push_back(e);
             }
-            routed_this_iter = static_cast<int32_t>(rip_list.size());
+            if (it >= 14 && (it & 1)) {
+                std::reverse(rip_list.begin(), rip_list.end());
+            }
+            routed_this_iter = 0;
             for (size_t ri = 0; ri < rip_list.size(); ++ri) {
                 int32_t e = rip_list[ri];
+                if (it >= 8) {
+                    bool still_ov = false;
+                    for (const auto& pr : net_trees[e]) {
+                        if (!is_tie_root[pr.first] && hot[pr.first].occ > 1) { still_ov = true; break; }
+                    }
+                    if (!still_ov) continue;
+                }
                 ripup_tree(e);
                 if (!route_single_net(e, pres_fac, false)) return -(100000 + e);
                 commit_tree(e);
+                ++routed_this_iter;
                 if ((ri + 1) % 20000 == 0) {
                     double sec_p = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_it0).count();
                     std::fprintf(stdout, "[ownpr-router] iter=%d progress %zu/%zu (%.2fs, tier2=%lld, tier3=%lld)\n",
@@ -5499,10 +5512,15 @@ EXPORT int32_t bridge_route_design(
             float mx = 0.0f, mx_det = 0.0f, mx_sc = 0.0f;
             int32_t sb = snk_offsets[e], se = snk_offsets[e + 1];
             for (int32_t si = sb; si < se; ++si) {
+                if (snk_crit && snk_crit[si] < 0.0f) {
+                    out_detour = 0.0f;
+                    out_sc = 0.0f;
+                    return 0.0f;
+                }
                 int32_t sk = snk_ids[si];
                 if (sk < 0 || sk >= N || hot[sk].vis_stamp != st_p) continue;
                 float sc = snk_crit ? snk_crit[si] : net_crit[e];
-                if (sc < 0.85f) continue;
+                if (sc < 0.55f) continue;
                 float d = hot[sk].best_g;
                 if (d > mx) mx = d;
                 int dr = std::min<int>(std::abs(g_state.eff_r[sk] - s0_r), 110);
@@ -5517,16 +5535,17 @@ EXPORT int32_t bridge_route_design(
         for (int pol_pass = 0; pol_pass < 2; ++pol_pass) {
             std::vector<std::pair<float, int32_t>> cand_pol;
             for (int32_t e : sig_nets) {
-                if ((net_flags[e] & 7) != 0 || net_crit[e] < 0.86f) continue;
+                if ((net_flags[e] & 7) != 0 || net_crit[e] < 0.55f) continue;
                 int32_t ns = snk_offsets[e + 1] - snk_offsets[e];
-                if (ns <= 0 || ns > 128) continue;
+                if (ns <= 0 || ns > 192) continue;
                 float det = 0.0f, sc = 0.0f;
                 eval_tree_crit_max(e, net_trees[e], det, sc);
-                if (det > 0.12f) cand_pol.emplace_back(-(sc * det), e);
+                float min_det = (sc >= 0.84f) ? 0.12f : ((sc >= 0.70f) ? 0.25f : 0.42f);
+                if (det > min_det) cand_pol.emplace_back(-(sc * det), e);
             }
             if (cand_pol.empty()) break;
             std::sort(cand_pol.begin(), cand_pol.end());
-            if (cand_pol.size() > 600) cand_pol.resize(600);
+            if (cand_pol.size() > 900) cand_pol.resize(900);
             int32_t pass_imp = 0;
             for (const auto& [_, e] : cand_pol) {
                 float old_det = 0.0f, old_sc = 0.0f;

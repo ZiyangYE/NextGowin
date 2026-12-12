@@ -357,9 +357,19 @@ std::string extract_tr_section(std::string_view text, std::string_view title, bo
         }
     }
     if (start_line >= lines.size()) return "";
+    std::string own_num_pfx;
+    {
+        size_t p = 0;
+        while (p < title.size() && (std::isdigit(static_cast<unsigned char>(title[p])) || title[p] == '.')) ++p;
+        if (p > 0) own_num_pfx = std::string(title.substr(0, p));
+    }
     std::vector<std::string> sec;
     for (size_t i = start_line; i < lines.size(); ++i) {
         const std::string& ln = lines[i];
+        if (!own_num_pfx.empty() && starts_with(ln, own_num_pfx + ".")) {
+            sec.push_back(ln);
+            continue;
+        }
         if (general_numbered_end) {
             // `^\d+(?:\.\d+)*\.?\s+[A-Za-z]`
             size_t j = 0;
@@ -415,6 +425,21 @@ JsonValue parse_gowin_tr_summaries(std::string_view tr_text, double hold_uncerta
             } catch (...) {}
         }
     }
+    auto count_neg_path_table = [&](std::string_view sec_title) -> int64_t {
+        int64_t cnt = 0;
+        std::string tbl = extract_tr_section(tr_text, sec_title, false);
+        for (const auto& ln : split_lines(tbl)) {
+            auto flds = split_ws(ln);
+            if (flds.size() >= 9 && std::all_of(flds[0].begin(), flds[0].end(), [](unsigned char c) { return std::isdigit(c); })) {
+                try {
+                    if (std::stod(flds[1]) < 0.0) ++cnt;
+                } catch (...) {}
+            }
+        }
+        return cnt;
+    };
+    if (rec_viol == 0) rec_viol = count_neg_path_table("3.1.3 Recovery Paths Table");
+    if (rem_viol == 0) rem_viol = count_neg_path_table("3.1.4 Removal Paths Table");
     std::string mpw_sec = extract_tr_section(tr_text, "3.2 Minimum Pulse Width Table", true);
     for (const auto& ln : split_lines(mpw_sec)) {
         auto flds = split_ws(ln);
@@ -1850,8 +1875,27 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             throw std::runtime_error("readDevice failed");
         if (reinterpret_cast<int (*)(uint64_t)>(gw_req("?readConfigAttFile@@YAHPEAVglobalMem@@@Z"))(mem) != 0)
             throw std::runtime_error("readConfigAttFile failed");
-        if (reinterpret_cast<int (*)(uint64_t)>(gw_req("?readInput@VLGPARSE@@YAHPEAVglobalMem@@@Z"))(mem) != 0)
-            throw std::runtime_error("readInput failed");
+        int rd_in_rc = reinterpret_cast<int (*)(uint64_t)>(gw_req("?readInput@VLGPARSE@@YAHPEAVglobalMem@@@Z"))(mem);
+        if (rd_in_rc != 0) {
+            std::string cur_log = (file_exists(path_join(out, "pnr.log")) ? read_file_text(path_join(out, "pnr.log")) : "")
+                                + "\n"
+                                + (file_exists(path_join(out, "mapped.log")) ? read_file_text(path_join(out, "mapped.log")) : "");
+            bool has_other_err = false;
+            for (const auto& ln : split_lines(cur_log)) {
+                if (starts_with(trim(ln), "ERROR") && ln.find("(PA2078)") == std::string::npos) {
+                    has_other_err = true;
+                    break;
+                }
+            }
+            uint64_t chk_des = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getDesign@globalMem@@QEAAPEAVDesign@NETLIST@@XZ"))(mem);
+            GwRawVec chk_hv{};
+            if (chk_des) {
+                reinterpret_cast<void (*)(uint64_t, void*)>(gw_req("?getHierAllInsts@Design@NETLIST@@QEAAXAEAV?$vector@PEAVInstance@NETLIST@@V?$allocator@PEAVInstance@NETLIST@@@std@@@std@@@Z"))(chk_des, &chk_hv);
+            }
+            if (has_other_err || !chk_des || chk_hv.begin == chk_hv.end) {
+                throw std::runtime_error("readInput failed");
+            }
+        }
 
         alignas(16) uint8_t switch_storage[0x80]{};
         uint64_t switch_ptr = reinterpret_cast<uint64_t>(switch_storage);
@@ -2398,6 +2442,16 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         std::sort(pll_bot_idxs.begin(), pll_bot_idxs.end(), [&](int a, int b) { return pll_rcs[a].second < pll_rcs[b].second; });
 
         std::vector<uint64_t> pll_objs;
+        auto physical_serdes_quad = [&](uint64_t instance, bool& position) {
+            auto get_serdes = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getSerdes@chip@NETLIST@@QEBAPEAVserdes@2@XZ"));
+            auto get_position = reinterpret_cast<bool (*)(uint64_t)>(gw_req("?getPositionFlag@Gtr12_quad_db@NETLIST@@QEAA_NXZ"));
+            uint64_t serdes = get_serdes(chip);
+            if (!serdes) throw std::runtime_error("Device lacks physical SerDes quad sites");
+            position = get_position(instance);
+            uint64_t quad = rd_ptr(serdes + (position ? 8ULL : 0ULL));
+            if (!quad) throw std::runtime_error("Missing physical GTR12 quad site for " + inst_name[instance]);
+            return quad;
+        };
         for (uint64_t o : insts) if (inst_type[o] == 99) pll_objs.push_back(o);
         std::unordered_map<uint64_t, int> pll_assign;
         std::unordered_set<int> used_pll_idx;
@@ -2448,6 +2502,11 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     uint64_t drv_o = net_drv[pr.net].inst;
                     if (iob_assign.count(drv_o)) ref_rc = {iob_assign[drv_o].r, iob_assign[drv_o].c};
                     else if (pll_assign.count(drv_o)) ref_rc = pll_rcs[pll_assign[drv_o]];
+                    else if (inst_type[drv_o] == 20) {
+                        bool position = false;
+                        uint64_t quad = physical_serdes_quad(drv_o, position);
+                        ref_rc = {rd_i16_mem(quad + 0x12), rd_i16_mem(quad + 0x14)};
+                    }
                 }
             }
             int best_i = -1, best_d = 1000000000;
@@ -2583,6 +2642,12 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             if (pll_assign.count(drv_o)) { ref_rc = pll_rcs[pll_assign[drv_o]]; return true; }
             if (iob_assign.count(drv_o)) { ref_rc = {iob_assign[drv_o].r, iob_assign[drv_o].c}; return true; }
             if (dll_assign.count(drv_o)) { ref_rc = dll_assign[drv_o]; return true; }
+            if (inst_type.count(drv_o) && inst_type[drv_o] == 20) {
+                bool position = false;
+                uint64_t quad = physical_serdes_quad(drv_o, position);
+                ref_rc = {rd_i16_mem(quad + 0x12), rd_i16_mem(quad + 0x14)};
+                return true;
+            }
             return false;
         };
         std::unordered_map<uint64_t, std::pair<int, int>> dhcen_assign;
@@ -3300,16 +3365,11 @@ int run_internal_pnr_worker(std::string_view out_dir) {
 
         std::unordered_map<uint64_t, bool> gtr_pos_flag;
         if (!gtr_objs.empty()) {
-            auto fn_get_serdes = reinterpret_cast<uint64_t (*)(uint64_t)>(gw_req("?getSerdes@chip@NETLIST@@QEBAPEAVserdes@2@XZ"));
-            auto fn_pos_gtr    = reinterpret_cast<bool (*)(uint64_t)>(gw_req("?getPositionFlag@Gtr12_quad_db@NETLIST@@QEAA_NXZ"));
-            auto fn_sp2n_gtr   = reinterpret_cast<void (*)(uint64_t)>(gw_req("?setPin2Node@Gtr12_quad_db@NETLIST@@UEAAXXZ"));
-            uint64_t s_ptr = fn_get_serdes(chip);
-            if (!s_ptr) throw std::runtime_error("Device lacks physical SerDes quad sites");
+            auto fn_sp2n_gtr = reinterpret_cast<void (*)(uint64_t)>(gw_req("?setPin2Node@Gtr12_quad_db@NETLIST@@UEAAXXZ"));
             for (uint64_t go : gtr_objs) {
-                bool pos = fn_pos_gtr(go);
+                bool pos = false;
+                uint64_t phy_q = physical_serdes_quad(go, pos);
                 gtr_pos_flag[go] = pos;
-                uint64_t phy_q = rd_ptr(s_ptr + (pos ? 8ULL : 0ULL));
-                if (!phy_q) throw std::runtime_error("Missing physical GTR12 quad site for " + inst_name[go]);
                 fn_setphy(go, phy_q);
                 fn_setlogic(phy_q, go);
                 wr_ptr(go + 0x48, phy_q);
@@ -3352,6 +3412,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         std::vector<uint8_t> fixed_reserved_cfu_grid(111 * 184, 0U);
         size_t fixed_reserved_cfu_cnt = 0;
         std::unordered_map<uint64_t, std::vector<std::pair<int, int>>> fx_inst_rcs;
+        std::unordered_map<uint64_t, std::pair<int, int>> fx_pin_rc;
         if (!fx_pins.empty()) {
             int32_t nfq = static_cast<int32_t>(fx_pins.size());
             std::vector<int32_t> fq_off(nfq + 1, 0);
@@ -3377,7 +3438,10 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                                 fixed_reserved_cfu_grid[nr * 184 + nc] = 1U;
                                 ++fixed_reserved_cfu_cnt;
                             }
-                            if (nt && !check_const(nt)) fx_inst_rcs[fo].emplace_back(nr, nc);
+                            if (nt && !check_const(nt)) {
+                                fx_inst_rcs[fo].emplace_back(nr, nc);
+                                if (!fx_pin_rc.count(fx_pins[idx_f])) fx_pin_rc[fx_pins[idx_f]] = {nr, nc};
+                            }
                         }
                     }
                 }
@@ -3770,9 +3834,19 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             auto [ar, ac] = fixed_anchor_rc({oo}, 100, 2);
             add_unit(0, 0, -1, {-1, -1}, 0, 0, ar, ac, {oo});
         }
+        std::map<std::pair<int, int>, int32_t> gtr_rc_uid;
         for (uint64_t go : gtr_objs) {
-            auto [ar, ac] = fixed_anchor_rc({go}, 109, gtr_pos_flag[go] ? 135 : 45);
+            auto [ar, ac] = fixed_anchor_rc({go}, 5, gtr_pos_flag[go] ? 117 : 55);
             add_unit(0, 0, -1, {-1, -1}, 0, 0, ar, ac, {go});
+            for (const auto* plist : {&inst_in_pins[go], &inst_out_pins[go]}) {
+                for (const auto& pr : *plist) {
+                    auto pit = fx_pin_rc.find(pr.pin);
+                    if (pit != fx_pin_rc.end() && !gtr_rc_uid.count(pit->second)) {
+                        int32_t puid = add_unit(0, 0, -1, {-1, -1}, 0, 0, pit->second.first, pit->second.second, {});
+                        gtr_rc_uid[pit->second] = puid;
+                    }
+                }
+            }
         }
         for (uint64_t ao : ae350_objs) {
             auto [ar, ac] = fixed_anchor_rc({ao}, 20, 150);
@@ -4136,7 +4210,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             if (is_comb_inst[o] && !(t == 6 && inst_sub[o] != 98)) continue;
             auto [l_clk, _] = inst_capture_clk_and_period(o);
             bool launch_fall = (t == 50 && reg_is_fall.count(o) && reg_is_fall[o]);
-            double t_co = (t == 5) ? 2.15 : (t == 4) ? 2.30 : (t == 6) ? 0.56 : (t == 50 || t == 70) ? (launch_fall ? 0.39 : 0.36) : 0.70;
+            double t_co = (t == 5) ? 2.15 : (t == 4) ? 2.30 : (t == 20) ? 1.94 : (t == 6) ? 0.56 : (t == 50 || t == 70) ? (launch_fall ? 0.39 : 0.36) : 0.70;
             for (const auto& pr : inst_out_pins[o]) {
                 if (pr.net && !check_const(pr.net) && !clock_nets.count(pr.net) && !false_nets.count(pr.net)) {
                     if (t_co > net_drv_arr[pr.net]) {
@@ -4219,7 +4293,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 }
                 domain_periods[eff_dom] = eff_per;
                 double per_use = (eff_per >= 100.0) ? 25.0 : eff_per;
-                double t_su = (t == 5) ? 0.85 : (t == 4) ? 1.05 : is_ram16_seq ? 0.28 : (t == 50 || t == 70) ? ((pr.lbl != "D") ? 0.38 : 0.22) : 0.65;
+                double t_su = (t == 5) ? 0.85 : (t == 4) ? 1.05 : is_ram16_seq ? 0.28 : (t == 50 || t == 70) ? ((pr.lbl == "CLEAR" || pr.lbl == "PRESET") ? 0.58 : ((pr.lbl != "D") ? 0.38 : 0.22)) : 0.65;
                 double req_full = per_use - t_su;
                 double req_half = 0.5 * per_use - t_su - (cap_fall ? 0.35 : 0.0);
                 if (!domain_endpoints.count(eff_dom)) domain_order.push_back(eff_dom);
@@ -4340,7 +4414,9 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 }
             }
 
-            double d_span = std::max(3.0, std::min(9.5, d_max_arr * 0.75));
+            double d_span = (!measured_pin_w.empty() || d_worst < -0.8)
+                          ? std::max(2.6, std::min(4.8, d_max_arr * 0.45))
+                          : std::max(3.0, std::min(8.5, d_max_arr * 0.72));
             double raw_dom_per = domain_periods.count(dom_nt) ? domain_periods[dom_nt] : 12.5;
             double d_cap = (raw_dom_per >= 100.0 && (raw_dom_per - d_max_arr) > 50.0) ? 0.30
                          : (d_worst >= std::max(1.5, 0.18 * raw_dom_per)) ? 0.42 : 0.99;
@@ -4384,15 +4460,36 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             if (fb_j.contains("crit_pins")) for (const auto& [k, v] : fb_j["crit_pins"].as_obj()) fb_pins[k] = v.as_f64();
             if (fb_j.contains("hold_pins")) for (const auto& [k, v] : fb_j["hold_pins"].as_obj()) fb_hold_pins[k] = v.as_f64();
             std::unordered_set<std::string> matched_fb_insts;
+            std::unordered_set<uint64_t> fb_boosted_async_nets;
             size_t boosted_pins = 0;
             for (const auto& pk : pin_crit_order) {
                 const std::string& inm = inst_name[pk.inst];
                 auto bit = fb_pins.find(inm + "/" + pk.lbl);
                 if (bit != fb_pins.end() && bit->second > 0.0) {
                     pin_crit_map[pk] = std::max(pin_crit_map[pk], bit->second);
-                    fb_edge_boost.insert(pk);
+                    if (bit->second >= 0.915) fb_edge_boost.insert(pk);
                     matched_fb_insts.insert(inm);
                     ++boosted_pins;
+                    if (bit->second >= 0.88 && (pk.lbl == "CLEAR" || pk.lbl == "PRESET")) {
+                        for (const auto& pr : inst_in_pins[pk.inst]) {
+                            if (pr.lbl == pk.lbl && pr.net && net_sinks_inst[pr.net].size() >= 16) {
+                                fb_boosted_async_nets.insert(pr.net);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!fb_boosted_async_nets.empty()) {
+                for (uint64_t hnt : fb_boosted_async_nets) {
+                    net_dom_crit[hnt] = std::max(net_dom_crit[hnt], 0.78);
+                    for (const auto& snk : net_sinks_inst[hnt]) {
+                        if (snk.lbl != "CLEAR" && snk.lbl != "PRESET") continue;
+                        PinKey spk{snk.inst, snk.lbl};
+                        if (auto pit = pin_crit_map.find(spk); pit != pin_crit_map.end()) {
+                            pit->second = std::max(pit->second, 0.78);
+                        }
+                    }
                 }
             }
             if (fb_j.contains("crit_insts")) {
@@ -4409,7 +4506,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                                 auto [cit, cins] = pin_crit_map.emplace(pk, std::max(0.05, b_val * 0.95));
                                 if (cins) pin_crit_order.push_back(pk);
                                 else cit->second = std::max(cit->second, b_val * 0.95);
-                                fb_edge_boost.insert(pk);
+                                if (b_val * 0.95 >= 0.915) fb_edge_boost.insert(pk);
                                 ++boosted_pins;
                             }
                         }
@@ -4462,7 +4559,11 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             auto du_it = inst_to_unit.find(drv_o);
             if (du_it == inst_to_unit.end()) continue;
             int32_t u_drv = du_it->second;
-            bool drv_hard = (inst_type[drv_o] == 4 || inst_type[drv_o] == 5 || inst_type[drv_o] == 211);
+            if (inst_type[drv_o] == 20) {
+                auto pit = fx_pin_rc.find(net_drv[nt].pin);
+                if (pit != fx_pin_rc.end() && gtr_rc_uid.count(pit->second)) u_drv = gtr_rc_uid[pit->second];
+            }
+            bool drv_hard = (inst_type[drv_o] == 4 || inst_type[drv_o] == 5 || inst_type[drv_o] == 20 || inst_type[drv_o] == 211);
 
             std::vector<int32_t> u_order;
             std::unordered_map<int32_t, double> u_max_c;
@@ -4470,13 +4571,18 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             if (auto sit = net_sinks_inst.find(nt); sit != net_sinks_inst.end()) {
                 for (const auto& snk : sit->second) {
                     auto su_it = inst_to_unit.find(snk.inst);
-                    if (su_it == inst_to_unit.end() || su_it->second == u_drv) continue;
+                    if (su_it == inst_to_unit.end()) continue;
                     int32_t u_s = su_it->second;
+                    if (inst_type[snk.inst] == 20) {
+                        auto pit = fx_pin_rc.find(snk.pin);
+                        if (pit != fx_pin_rc.end() && gtr_rc_uid.count(pit->second)) u_s = gtr_rc_uid[pit->second];
+                    }
+                    if (u_s == u_drv) continue;
                     double cc = conn_crit_of(nt, snk.inst, snk.lbl);
                     auto [mit, mins] = u_max_c.emplace(u_s, cc);
                     if (mins) u_order.push_back(u_s);
                     else if (cc > mit->second) mit->second = cc;
-                    if (inst_type[snk.inst] == 4 || inst_type[snk.inst] == 5 || inst_type[snk.inst] == 211) u_hard.insert(u_s);
+                    if (inst_type[snk.inst] == 4 || inst_type[snk.inst] == 5 || inst_type[snk.inst] == 20 || inst_type[snk.inst] == 211) u_hard.insert(u_s);
                     if (fb_edge_boost.count(PinKey{snk.inst, snk.lbl})) u_fb.insert(u_s);
                     if (pin_half_crit.count(PinKey{snk.inst, snk.lbl})) u_half.insert(u_s);
                 }
@@ -4634,9 +4740,25 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         for (int32_t u = 0; u < num_units; ++u) { ur_py[u] = out_r[u]; uc_py[u] = out_c[u]; }
         std::unordered_map<uint64_t, int32_t> net_drv_unit;
         for (uint64_t nt : net_drv_order) {
-            auto it = inst_to_unit.find(net_drv[nt].inst);
-            net_drv_unit[nt] = (it != inst_to_unit.end()) ? it->second : -1;
+            uint64_t drv_o = net_drv[nt].inst;
+            auto it = inst_to_unit.find(drv_o);
+            int32_t du = (it != inst_to_unit.end()) ? it->second : -1;
+            if (du >= 0 && inst_type[drv_o] == 20) {
+                auto pit = fx_pin_rc.find(net_drv[nt].pin);
+                if (pit != fx_pin_rc.end() && gtr_rc_uid.count(pit->second)) du = gtr_rc_uid[pit->second];
+            }
+            net_drv_unit[nt] = du;
         }
+        auto snk_unit_of = [&](const auto& snk) -> int32_t {
+            auto sit_u = inst_to_unit.find(snk.inst);
+            if (sit_u == inst_to_unit.end()) return -1;
+            int32_t su = sit_u->second;
+            if (inst_type[snk.inst] == 20) {
+                auto pit = fx_pin_rc.find(snk.pin);
+                if (pit != fx_pin_rc.end() && gtr_rc_uid.count(pit->second)) su = gtr_rc_uid[pit->second];
+            }
+            return su;
+        };
         std::unordered_map<uint64_t, double> net_slope;
         for (const auto& [nt, cnt] : net_in_cnt) {
             net_slope[nt] = 0.041 + ((cnt >= 64) ? 0.023 : ((cnt >= 16) ? 0.010 : 0.0));
@@ -4646,7 +4768,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             int t = inst_type[o];
             if (is_comb_inst[o] && !(t == 6 && inst_sub[o] != 98)) continue;
             bool launch_fall = (t == 50 && reg_is_fall.count(o) && reg_is_fall[o]);
-            double t_co = (t == 5) ? 2.15 : (t == 4) ? 2.30 : (t == 6) ? 0.56 : (t == 50 || t == 70) ? (launch_fall ? 0.39 : 0.36) : 0.70;
+            double t_co = (t == 5) ? 2.15 : (t == 4) ? 2.30 : (t == 20) ? 1.94 : (t == 6) ? 0.56 : (t == 50 || t == 70) ? (launch_fall ? 0.39 : 0.36) : 0.70;
             for (const auto& pr : inst_out_pins[o]) {
                 if (pr.net && !check_const(pr.net) && !clock_nets.count(pr.net) && !false_nets.count(pr.net)) {
                     if (t_co > seq_launch_arr[pr.net]) seq_launch_arr[pr.net] = t_co;
@@ -4672,6 +4794,13 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             if (!nt || packed_zero_wire_nets.count(nt)) return 0.0;
             int32_t du = net_drv_unit.count(nt) ? net_drv_unit[nt] : -1;
             int32_t su = inst_to_unit.count(snk_o) ? inst_to_unit[snk_o] : -1;
+            if (su >= 0 && inst_type[snk_o] == 20) {
+                if (auto sit = net_sinks_inst.find(nt); sit != net_sinks_inst.end()) {
+                    for (const auto& sk : sit->second) {
+                        if (sk.inst == snk_o) { su = snk_unit_of(sk); break; }
+                    }
+                }
+            }
             if (du < 0 || su < 0 || du == su) return 0.0;
             double sl = net_slope.count(nt) ? net_slope[nt] : 0.041;
             int dist = std::abs(ur_py[du] - ur_py[su]) + std::abs(uc_py[du] - uc_py[su]);
@@ -4723,6 +4852,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         std::unordered_map<PinKey, double, PinKeyHash> pl_pin_arr_drv;
         std::unordered_map<PinKey, double, PinKeyHash> pl_pin_scale;
         std::unordered_map<PinKey, double, PinKeyHash> pl_pin_eff_slk;
+        std::unordered_map<PinKey, double, PinKeyHash> pl_pin_norm_slk;
         std::vector<PinKey> pl_pin_order;
         std::vector<DomStaMeta> dom_sta_meta;
 
@@ -4734,6 +4864,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             pl_pin_arr_drv.clear();
             pl_pin_scale.clear();
             pl_pin_eff_slk.clear();
+            pl_pin_norm_slk.clear();
             pl_pin_order.clear();
             dom_sta_meta.clear();
 
@@ -4926,8 +5057,14 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         };
         static constexpr int STEP_SIZES[6] = {32, 16, 8, 4, 2, 1};
 
-        for (int mm_sweep = 0; mm_sweep < 6; ++mm_sweep) {
+        const int max_mm_sweeps = (num_units >= 12000) ? 10 : 6;
+        const size_t mm_cand_cap = (num_units >= 12000) ? 3600u : 2400u;
+        for (int mm_sweep = 0; mm_sweep < max_mm_sweeps; ++mm_sweep) {
             compute_placed_sta();
+            double global_min_slk = 0.0;
+            for (const auto& dm : dom_sta_meta) {
+                if (dm.worst_slk < global_min_slk) global_min_slk = dm.worst_slk;
+            }
             std::unordered_map<int32_t, double> unit_worst_slk;
             std::unordered_set<int32_t> unit_is_half;
             for (const auto& pk : pl_pin_order) {
@@ -4956,15 +5093,17 @@ int run_internal_pnr_worker(std::string_view out_dir) {
             std::sort(cand_units.begin(), cand_units.end(), [](const auto& a, const auto& b) {
                 return std::make_pair(a.second, a.first) < std::make_pair(b.second, b.first);
             });
-            if (cand_units.size() > 2400) cand_units.resize(2400);
+            const double min_cand_slk = cand_units[0].second;
+            if (cand_units.size() > mm_cand_cap) cand_units.resize(mm_cand_cap);
 
             int sweep_moved = 0;
             for (auto [u, u_slk] : cand_units) {
                 int cur_r = ur_py[u], cur_c = uc_py[u];
                 int32_t uk = unit_kind[u];
                 bool u_hf = unit_is_half.count(u) > 0;
-                int min_dist = (u_slk < 0.45 || u_hf) ? 1 : 3;
-                double min_gain = (u_slk < 0.45) ? (u_hf ? 0.030 : 0.045) : ((u_slk < 0.85) ? 0.14 : 0.25);
+                bool near_worst = (u_slk < 0.80) || (min_cand_slk < 1.60 && (u_slk - min_cand_slk) < 1.15);
+                int min_dist = (near_worst || u_hf) ? 1 : 3;
+                double min_gain = near_worst ? (u_hf ? 0.030 : 0.045) : ((u_slk < 1.50) ? 0.14 : 0.25);
                 int r_lo_b = 999, r_hi_b = -999, c_lo_b = 999, c_hi_b = -999;
                 auto upd_bbox = [&](int rr, int cc) {
                     if (rr < r_lo_b) r_lo_b = rr;
@@ -5046,7 +5185,7 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                         double s_q = net_slope.count(opr.net) ? net_slope[opr.net] : 0.041;
                         if (auto sit = net_sinks_inst.find(opr.net); sit != net_sinks_inst.end()) {
                             for (const auto& snk : sit->second) {
-                                int32_t su = inst_to_unit.count(snk.inst) ? inst_to_unit[snk.inst] : -1;
+                                int32_t su = snk_unit_of(snk);
                                 PinKey spk{snk.inst, snk.lbl};
                                 if (su >= 0 && su != u && pl_pin_req.count(spk)) {
                                     double sc = pl_pin_scale[spk];
@@ -5068,6 +5207,8 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     if (lit == lut_by_uid.end()) continue;
                     uint64_t lo = lit->second;
                     std::vector<L1Term> in_neg_terms, out_terms;
+                    double worst_in_v = 1e18, worst_out_v = 1e18;
+                    int crit_in_r = cur_r, crit_in_c = cur_c, crit_out_r = cur_r, crit_out_c = cur_c;
                     for (const auto& pr : inst_in_pins[lo]) {
                         if (!pr.net || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
                         int32_t du = net_drv_unit.count(pr.net) ? net_drv_unit[pr.net] : -1;
@@ -5075,7 +5216,10 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                             PinKey lpk{lo, pr.lbl};
                             double ad = pl_pin_arr_drv.count(lpk) ? pl_pin_arr_drv[lpk] : (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36);
                             double a0 = ad + 0.34 + lut4_pin_d(pr.lbl) + get_cong_ex(lo, pr.lbl);
-                            in_neg_terms.push_back({ur_py[du], uc_py[du], net_slope.count(pr.net) ? net_slope[pr.net] : 0.041, -a0});
+                            double sl_i = net_slope.count(pr.net) ? net_slope[pr.net] : 0.041;
+                            in_neg_terms.push_back({ur_py[du], uc_py[du], sl_i, -a0});
+                            double v_cur = -a0 - sl_i * (std::abs(cur_r - ur_py[du]) + std::abs(cur_c - uc_py[du]));
+                            if (v_cur < worst_in_v) { worst_in_v = v_cur; crit_in_r = ur_py[du]; crit_in_c = uc_py[du]; }
                             if (net_drv.count(pr.net) && inst_type[net_drv[pr.net].inst] == 2) add_mux_rc(in_mux_rcs, ur_py[du], uc_py[du]);
                             upd_bbox(ur_py[du], uc_py[du]);
                         }
@@ -5085,18 +5229,20 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                         double s_f = net_slope.count(opr.net) ? net_slope[opr.net] : 0.041;
                         if (auto sit = net_sinks_inst.find(opr.net); sit != net_sinks_inst.end()) {
                             for (const auto& snk : sit->second) {
-                                int32_t su = inst_to_unit.count(snk.inst) ? inst_to_unit[snk.inst] : -1;
+                                int32_t su = snk_unit_of(snk);
                                 if (su >= 0 && su != u && pl_pin_req.count({snk.inst, snk.lbl})) {
                                     double b_o = pl_pin_req[{snk.inst, snk.lbl}] - 0.34 - get_cong_ex(snk.inst, snk.lbl);
                                     out_terms.push_back({ur_py[su], uc_py[su], s_f, b_o});
+                                    double v_cur = b_o - s_f * (std::abs(cur_r - ur_py[su]) + std::abs(cur_c - uc_py[su]));
+                                    if (v_cur < worst_out_v) { worst_out_v = v_cur; crit_out_r = ur_py[su]; crit_out_c = uc_py[su]; }
                                     upd_bbox(ur_py[su], uc_py[su]);
                                 }
                             }
                         }
                     }
                     if (in_neg_terms.empty() || out_terms.empty()) continue;
-                    mid_r = static_cast<int>(0.5 * (r_lo_b + r_hi_b));
-                    mid_c = static_cast<int>(0.5 * (c_lo_b + c_hi_b));
+                    mid_r = (crit_in_r + crit_out_r) / 2;
+                    mid_c = (crit_in_c + crit_out_c) / 2;
                     in_env = build_min_l1_env(in_neg_terms);
                     out_env = build_min_l1_env(out_terms);
                 } else if (uk == 5) {
@@ -5106,6 +5252,8 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                     uint64_t root_o = mrec.root;
                     double leaf_mux_d = (mrec.lvl == 6) ? 0.390 : 0.195;
                     std::vector<L1Term> in_neg_terms, out_terms;
+                    double worst_in_v = 1e18, worst_out_v = 1e18;
+                    int crit_in_r = cur_r, crit_in_c = cur_c, crit_out_r = cur_r, crit_out_c = cur_c;
                     for (uint64_t mo : mrec.members) {
                         for (const auto& pr : inst_in_pins[mo]) {
                             if (!pr.net || packed_zero_wire_nets.count(pr.net) || check_const(pr.net) || clock_nets.count(pr.net) || false_nets.count(pr.net)) continue;
@@ -5117,7 +5265,10 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                                 PinKey mpk{mo, pr.lbl};
                                 double ad = pl_pin_arr_drv.count(mpk) ? pl_pin_arr_drv[mpk] : (pl_drv_arr.count(pr.net) ? pl_drv_arr[pr.net] : 0.36);
                                 double a0 = ad + 0.34 + int_d + get_cong_ex(mo, pr.lbl);
-                                in_neg_terms.push_back({ur_py[du], uc_py[du], net_slope.count(pr.net) ? net_slope[pr.net] : 0.041, -a0});
+                                double sl_i = net_slope.count(pr.net) ? net_slope[pr.net] : 0.041;
+                                in_neg_terms.push_back({ur_py[du], uc_py[du], sl_i, -a0});
+                                double v_cur = -a0 - sl_i * (std::abs(cur_r - ur_py[du]) + std::abs(cur_c - uc_py[du]));
+                                if (v_cur < worst_in_v) { worst_in_v = v_cur; crit_in_r = ur_py[du]; crit_in_c = uc_py[du]; }
                                 if (net_drv.count(pr.net) && inst_type[net_drv[pr.net].inst] == 2) add_mux_rc(in_mux_rcs, ur_py[du], uc_py[du]);
                                 upd_bbox(ur_py[du], uc_py[du]);
                             }
@@ -5128,10 +5279,12 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                         double s_f = net_slope.count(opr.net) ? net_slope[opr.net] : 0.041;
                         if (auto sit = net_sinks_inst.find(opr.net); sit != net_sinks_inst.end()) {
                             for (const auto& snk : sit->second) {
-                                int32_t su = inst_to_unit.count(snk.inst) ? inst_to_unit[snk.inst] : -1;
+                                int32_t su = snk_unit_of(snk);
                                 if (su >= 0 && su != u && pl_pin_req.count({snk.inst, snk.lbl})) {
                                     double b_o = pl_pin_req[{snk.inst, snk.lbl}] - 0.34 - get_cong_ex(snk.inst, snk.lbl);
                                     out_terms.push_back({ur_py[su], uc_py[su], s_f, b_o});
+                                    double v_cur = b_o - s_f * (std::abs(cur_r - ur_py[su]) + std::abs(cur_c - uc_py[su]));
+                                    if (v_cur < worst_out_v) { worst_out_v = v_cur; crit_out_r = ur_py[su]; crit_out_c = uc_py[su]; }
                                     add_mux_rc(out_mux_rcs, ur_py[su], uc_py[su]);
                                     upd_bbox(ur_py[su], uc_py[su]);
                                 }
@@ -5139,8 +5292,8 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                         }
                     }
                     if (in_neg_terms.empty() || out_terms.empty()) continue;
-                    mid_r = static_cast<int>(0.5 * (r_lo_b + r_hi_b));
-                    mid_c = static_cast<int>(0.5 * (c_lo_b + c_hi_b));
+                    mid_r = (crit_in_r + crit_out_r) / 2;
+                    mid_c = (crit_in_c + crit_out_c) / 2;
                     in_env = build_min_l1_env(in_neg_terms);
                     out_env = build_min_l1_env(out_terms);
                 } else {
@@ -5150,7 +5303,8 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 auto eval_raw = [&](int r, int c, bool is_cls3) -> std::pair<double, double> {
                     double mi = eval_min_l1_env(in_env, r, c) - (hit_mux_rc(in_mux_rcs, r, c) ? 0.60 : 0.0);
                     double mo = eval_min_l1_env(out_env, r, c) - (hit_mux_rc(out_mux_rcs, r, c) ? 0.60 : 0.0) - (is_cls3 ? 0.45 : 0.0);
-                    return (uk == 6) ? std::pair{std::min(mi, mo), mi} : std::pair{mo + mi, 99.0};
+                    if (uk == 6) return {std::min(mi, mo), mi};
+                    return {mo + mi, 99.0};
                 };
                 auto [cw0, cmi0] = eval_raw(cur_r, cur_c, cur_cls3);
                 cur_w = cw0;
@@ -5234,8 +5388,20 @@ int run_internal_pnr_worker(std::string_view out_dir) {
                 if (slk_p > 1e8) continue;
                 double rel_slk = std::max(0.0, slk_p - dm.worst_slk);
                 double pl_cc = std::min(pl_cap, std::max(0.05, pl_cap * (1.0 - rel_slk / pl_span)));
-                if (pl_cap > 0.90 && slk_p < 2.20) {
-                    pl_cc = std::max(pl_cc, std::min(0.985, 0.72 + 0.12 * std::max(0.0, 2.20 - slk_p)));
+                if (pl_cap > 0.90) {
+                    if (raw_dom_per <= 5.1 && dm.worst_slk < -2.0) {
+                        double dom_shift = std::min(0.0, dm.worst_slk + 0.80);
+                        double norm_slk = slk_p - dom_shift;
+                        if (norm_slk < 1.80) {
+                            pl_cc = std::max(pl_cc, std::min(0.985, 0.72 + 0.14 * std::max(0.0, 1.80 - norm_slk)));
+                        } else if ((pk.lbl == "CLEAR" || pk.lbl == "PRESET") && slk_p < 0.35) {
+                            pl_cc = std::max(pl_cc, 0.88);
+                        } else if (slk_p < 0.15) {
+                            pl_cc = std::max(pl_cc, 0.56);
+                        }
+                    } else if (slk_p < 2.20) {
+                        pl_cc = std::max(pl_cc, std::min(0.985, 0.72 + 0.12 * std::max(0.0, 2.20 - slk_p)));
+                    }
                 }
                 auto [cit, cins] = pin_crit_map.emplace(pk, pl_cc);
                 if (!cins && pl_cc > cit->second) cit->second = pl_cc;
@@ -6172,6 +6338,39 @@ int run_internal_pnr_worker(std::string_view out_dir) {
         // Similarly, read-only pROM/pROMX9 instances omit WRE and require WREA=(rb,cb,128)=GND.
         std::vector<int32_t> bsram_standalone_vcc_sinks;
         std::vector<int32_t> bsram_standalone_gnd_sinks;
+        // GW5AST-138B and GW5AST-138C SerDes GT_COMMON / upar MCU block at R1C156..R1C158 has 91 hidden
+        // fabric input pins omitted from Gtr12_quad_db::getAllInPins() whenever any GTR12_QUAD (Q0 or Q1)
+        // is instantiated: 86 VCC ties and 5 GND ties. Without tying these 91 endpoints, PMA/CMU lock fails.
+        if ((worker_dev_name == "GW5AST-138C" || worker_dev_name == "GW5AST-138B") && !gtr_objs.empty()) {
+            uint64_t rails[3]{};
+            for (uint64_t net : all_candidate_nets) {
+                const int rail = check_const(net);
+                if ((rail == 1 || rail == 2) && !rails[rail]) rails[rail] = net;
+            }
+            std::unordered_set<int32_t> connected;
+            for (const auto& entry : raw_sinks) connected.insert(entry.second.begin(), entry.second.end());
+            auto bind_serdes_sideband = [&](int column, int pin, int rail) {
+                const int32_t node = bridge.coord_to_id(1, static_cast<int16_t>(column), static_cast<int16_t>(pin));
+                if (node < 0) throw std::runtime_error("Missing GW5AST-138 SerDes sideband routing node");
+                if (connected.count(node)) return;
+                if (rails[rail]) {
+                    internal_only_nets.erase(rails[rail]);
+                    raw_sinks[rails[rail]].push_back(node);
+                } else {
+                    auto& fallback = (rail == 2) ? bsram_standalone_vcc_sinks : bsram_standalone_gnd_sinks;
+                    fallback.push_back(node);
+                }
+            };
+            for (int column : {156, 157}) {
+                for (int pin = 0; pin < 32; ++pin) bind_serdes_sideband(column, pin, 2);
+            }
+            for (int pin : {0,1,2,3,7,8,11,12,13,15,16,17,18,19,20,22,23,24,25,26,27,31}) {
+                bind_serdes_sideband(158, pin, 2);
+            }
+            for (int pin : {4,5,6,9,14}) {
+                bind_serdes_sideband(158, pin, 1);
+            }
+        }
         if (!bsram_objs.empty()) {
             uint64_t vcc_nt_ptr = 0, gnd_nt_ptr = 0;
             for (uint64_t nt : all_candidate_nets) {
@@ -7403,13 +7602,22 @@ StaFeedback extract_sta_timing_feedback(std::string_view tr_text) {
 
     auto parse_paths = [&](size_t start_ln, size_t end_ln, bool is_setup) {
         size_t i = start_ln;
+        double sec_worst_eff = 0.0;
+        bool got_sec_worst = false;
         while (i < end_ln) {
             std::string t = trim(lines[i]);
+            if (starts_with(t, "3.3.1.") || starts_with(t, "3.3.3.") || starts_with(t, "Report Command:")) {
+                sec_worst_eff = 0.0;
+                got_sec_worst = false;
+                ++i;
+                continue;
+            }
             if (starts_with(t, "Path") && t.size() > 4 && std::isdigit(static_cast<unsigned char>(t[4]))) {
                 size_t blk_end = i + 1;
                 while (blk_end < end_ln) {
                     std::string bt = trim(lines[blk_end]);
-                    if (starts_with(bt, "Path") && bt.size() > 4 && std::isdigit(static_cast<unsigned char>(bt[4]))) break;
+                    if ((starts_with(bt, "Path") && bt.size() > 4 && std::isdigit(static_cast<unsigned char>(bt[4])))
+                        || starts_with(bt, "3.3.1.") || starts_with(bt, "3.3.3.") || starts_with(bt, "Report Command:")) break;
                     ++blk_end;
                 }
                 bool has_slk = false;
@@ -7451,7 +7659,16 @@ StaFeedback extract_sta_timing_feedback(std::string_view tr_text) {
                                       || (launch_c.find("[R]") != std::string::npos && latch_c.find("[F]") != std::string::npos);
                     if (is_setup && slk < 0.0) {
                         double eff_slk = is_half_cycle ? (2.0 * slk) : slk;
-                        double boost = std::min(is_half_cycle ? 0.998 : 0.995, 0.935 + 0.060 * std::min(1.0, -eff_slk / 2.5));
+                        if (!got_sec_worst || eff_slk < sec_worst_eff) { sec_worst_eff = eff_slk; got_sec_worst = true; }
+                        double rel_to_sec = std::max(0.0, eff_slk - sec_worst_eff);
+                        double boost = 0.0;
+                        if (sec_worst_eff < -1.10) {
+                            boost = (rel_to_sec <= 0.55)
+                                ? std::min(is_half_cycle ? 0.998 : 0.995, 0.925 + 0.070 * ((0.55 - rel_to_sec) / 0.55))
+                                : std::max(0.76, 0.905 - 0.11 * std::min(1.35, rel_to_sec - 0.55));
+                        } else {
+                            boost = std::min(is_half_cycle ? 0.998 : 0.995, 0.935 + 0.060 * std::min(1.0, -eff_slk / 2.5));
+                        }
                         if (!from_i.empty()) fb.crit_insts[from_i] = std::max(fb.crit_insts[from_i], boost);
                         if (!to_i.empty()) fb.crit_insts[to_i] = std::max(fb.crit_insts[to_i], boost);
                         if (arr_start < blk_end) {
@@ -7504,15 +7721,28 @@ StaFeedback extract_sta_timing_feedback(std::string_view tr_text) {
 
     size_t su_beg = lines.size(), su_end = lines.size();
     size_t hd_beg = lines.size(), hd_end = lines.size();
+    size_t rc_beg = lines.size(), rc_end = lines.size();
+    size_t rm_beg = lines.size(), rm_end = lines.size();
+    auto is_after_33x = [](const std::string& rt, const char* cur_pfx) -> bool {
+        if (starts_with(rt, cur_pfx)) return false; // Sub-sections like "3.3.1.1 Setup Analysis Report[1]" stay inside 3.3.1
+        return starts_with(rt, "3.3.") || starts_with(rt, "3.4 ") || starts_with(rt, "3.5 ")
+            || starts_with(rt, "3.6 ") || starts_with(rt, "3.7 ") || starts_with(rt, "3.8 ");
+    };
     for (size_t i = 0; i < lines.size(); ++i) {
         std::string rt = rtrim(lines[i]);
         if (su_beg == lines.size() && rt == "3.3.1 Setup Analysis Report") su_beg = i + 1;
-        else if (su_beg < lines.size() && su_end == lines.size() && (starts_with(rt, "3.3.") || starts_with(rt, "3.4 ") || starts_with(rt, "3.5 "))) su_end = i;
+        else if (su_beg < lines.size() && su_end == lines.size() && is_after_33x(rt, "3.3.1")) su_end = i;
         if (hd_beg == lines.size() && rt == "3.3.2 Hold Analysis Report") hd_beg = i + 1;
-        else if (hd_beg < lines.size() && hd_end == lines.size() && (starts_with(rt, "3.3.") || starts_with(rt, "3.4 ") || starts_with(rt, "3.5 ") || starts_with(rt, "3.6 ") || starts_with(rt, "3.7 ") || starts_with(rt, "3.8 "))) hd_end = i;
+        else if (hd_beg < lines.size() && hd_end == lines.size() && is_after_33x(rt, "3.3.2")) hd_end = i;
+        if (rc_beg == lines.size() && rt == "3.3.3 Recovery Analysis Report") rc_beg = i + 1;
+        else if (rc_beg < lines.size() && rc_end == lines.size() && is_after_33x(rt, "3.3.3")) rc_end = i;
+        if (rm_beg == lines.size() && rt == "3.3.4 Removal Analysis Report") rm_beg = i + 1;
+        else if (rm_beg < lines.size() && rm_end == lines.size() && is_after_33x(rt, "3.3.4")) rm_end = i;
     }
     if (su_beg < lines.size()) parse_paths(su_beg, su_end, true);
     if (hd_beg < lines.size()) parse_paths(hd_beg, hd_end, false);
+    if (rc_beg < lines.size()) parse_paths(rc_beg, rc_end, true);
+    if (rm_beg < lines.size()) parse_paths(rm_beg, rm_end, false);
     return fb;
 }
 
@@ -7529,8 +7759,10 @@ PassScore score_pnr_summary(const JsonValue& chk_d, std::string_view tr_s) {
     }
     auto lines = split_lines(tr_s);
     double wns_su = 0.0, tns_su = 0.0;
+    bool any_su_row = false, any_rec_row = false;
+    double min_su_slk = 1e9, min_rec_slk = 1e9;
     double worst_fmax_ratio = 1.0;
-    bool got_tbl = false, got_tns = false, got_fmax = false;
+    bool got_tbl = false, got_rec_tbl = false, got_tns = false, got_fmax = false;
     auto parse_mhz = [](const std::string& tok) -> double {
         size_t lp = tok.find('(');
         std::string num = (lp != std::string::npos) ? tok.substr(0, lp) : tok;
@@ -7555,11 +7787,25 @@ PassScore score_pnr_summary(const JsonValue& chk_d, std::string_view tr_s) {
         } else if (!got_tbl && rt == "3.1.1 Setup Paths Table") {
             got_tbl = true;
             for (size_t k = i + 1; k < lines.size(); ++k) {
-                if (starts_with(lines[k], "3.1.2 ") || starts_with(lines[k], "3.2 ")) break;
+                if (starts_with(lines[k], "3.1.2 ") || starts_with(lines[k], "3.1.3 ") || starts_with(lines[k], "3.2 ")) break;
                 auto flds = split_ws(lines[k]);
                 if (flds.size() >= 9 && std::all_of(flds[0].begin(), flds[0].end(), [](unsigned char c) { return std::isdigit(c); })) {
-                    wns_su = std::stod(flds[1]);
-                    break;
+                    try {
+                        double sl = std::stod(flds[1]);
+                        if (!any_su_row || sl < min_su_slk) { min_su_slk = sl; any_su_row = true; }
+                    } catch (...) {}
+                }
+            }
+        } else if (!got_rec_tbl && rt == "3.1.3 Recovery Paths Table") {
+            got_rec_tbl = true;
+            for (size_t k = i + 1; k < lines.size(); ++k) {
+                if (starts_with(lines[k], "3.1.4 ") || starts_with(lines[k], "3.2 ")) break;
+                auto flds = split_ws(lines[k]);
+                if (flds.size() >= 9 && std::all_of(flds[0].begin(), flds[0].end(), [](unsigned char c) { return std::isdigit(c); })) {
+                    try {
+                        double sl = std::stod(flds[1]);
+                        if (!any_rec_row || sl < min_rec_slk) { min_rec_slk = sl; any_rec_row = true; }
+                    } catch (...) {}
                 }
             }
         } else if (!got_tns && rt == "2.4 Total Negative Slack Summary") {
@@ -7567,22 +7813,268 @@ PassScore score_pnr_summary(const JsonValue& chk_d, std::string_view tr_s) {
             for (size_t k = i + 1; k < lines.size(); ++k) {
                 if (starts_with(lines[k], "3.") || starts_with(lines[k], "2.5 ")) break;
                 auto flds = split_ws(lines[k]);
-                if (flds.size() == 4 && to_lower_ascii(flds[1]) == "setup") tns_su += std::stod(flds[2]);
+                if (flds.size() == 4) {
+                    std::string at = to_lower_ascii(flds[1]);
+                    if (at == "setup" || at == "recovery") tns_su += std::stod(flds[2]);
+                }
             }
         }
     }
+    if (any_su_row) wns_su = min_su_slk;
+    if (any_rec_row && (rec_v > 0 || !any_su_row)) wns_su = any_su_row ? std::min(wns_su, min_rec_slk) : min_rec_slk;
     bool core_cl = chk_d.contains("core_timing_closed") ? chk_d["core_timing_closed"].as_bool()
                  : (chk_d.contains("timing_closed") && chk_d["timing_closed"].as_bool());
     double primary_metric = (got_fmax && worst_fmax_ratio < 1.0)
         ? (std::round(worst_fmax_ratio * 10000.0) / 10000.0)
         : (1.0 + std::round(wns_su * 1000.0) / 1000.0);
+    int closure_tier = (core_cl && hold_v == 0 && rec_v == 0 && rem_v == 0) ? 2 : (core_cl ? 1 : 0);
     return {
-        core_cl ? 1 : 0,
-        (hold_v == 0 && rec_v == 0 && rem_v == 0) ? 1 : 0,
+        closure_tier,
+        (hold_v == 0 && rem_v == 0) ? 1 : 0,
         primary_metric,
-        -setup_v,
+        -(setup_v + rec_v),
         std::round(tns_su * 1000.0) / 1000.0
     };
+}
+
+int64_t uniquify_vg_multi_instance_modules(const std::string& vg_path) {
+    if (!file_exists(vg_path)) return 0;
+    std::string raw_txt = read_file_text(vg_path);
+    std::vector<std::string> lines = split_lines(raw_txt);
+    if (lines.empty()) return 0;
+
+    auto norm_ident = [](std::string_view sv) -> std::string {
+        std::string t = trim(sv);
+        if (!t.empty() && t.front() == '\\') t.erase(t.begin());
+        return t;
+    };
+
+    struct ModSpanU {
+        std::string name;
+        size_t start_ln = 0;
+        size_t body_start_ln = 0;
+        size_t end_ln = 0;
+        size_t hdr_tok_end = 0;
+        bool has_own_luts = false;
+    };
+    std::vector<ModSpanU> mod_spans;
+    std::unordered_map<std::string, size_t> mod_idx;
+    {
+        bool in_mod = false;
+        ModSpanU cur;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string& raw_ln = lines[i];
+            size_t lead = 0;
+            while (lead < raw_ln.size() && std::isspace(static_cast<unsigned char>(raw_ln[lead]))) ++lead;
+            std::string_view t(raw_ln.data() + lead, raw_ln.size() - lead);
+            if (t.empty() || starts_with(t, "//") || starts_with(t, "/*")) continue;
+            if (!in_mod && starts_with(t, "module") && t.size() > 6 && std::isspace(static_cast<unsigned char>(t[6]))) {
+                size_t p = lead + 6;
+                while (p < raw_ln.size() && std::isspace(static_cast<unsigned char>(raw_ln[p]))) ++p;
+                size_t e = p;
+                if (e < raw_ln.size() && raw_ln[e] == '\\') {
+                    ++e;
+                    while (e < raw_ln.size() && !std::isspace(static_cast<unsigned char>(raw_ln[e]))) ++e;
+                } else {
+                    while (e < raw_ln.size() && !std::isspace(static_cast<unsigned char>(raw_ln[e]))
+                           && raw_ln[e] != '(' && raw_ln[e] != ';' && raw_ln[e] != '#') ++e;
+                }
+                if (e > p) {
+                    cur = ModSpanU{};
+                    cur.name = norm_ident(std::string_view(raw_ln.data() + p, e - p));
+                    cur.start_ln = i;
+                    cur.hdr_tok_end = e;
+                    size_t hdr_end = i;
+                    while (hdr_end < lines.size() && lines[hdr_end].find(';') == std::string::npos) ++hdr_end;
+                    cur.body_start_ln = std::min(hdr_end + 1, lines.size());
+                    in_mod = true;
+                }
+                continue;
+            }
+            if (in_mod) {
+                std::string tr = trim(raw_ln);
+                if (tr == "endmodule" || (starts_with(tr, "endmodule") && (tr.size() == 9 || std::isspace(static_cast<unsigned char>(tr[9])) || tr[9] == '/'))) {
+                    cur.end_ln = i;
+                    if (!mod_idx.count(cur.name)) {
+                        mod_idx[cur.name] = mod_spans.size();
+                        mod_spans.push_back(std::move(cur));
+                    }
+                    in_mod = false;
+                }
+            }
+        }
+    }
+    if (mod_spans.size() <= 1) return 0;
+
+    struct ChildInstU {
+        std::string cmod;
+        size_t rel_ln = 0;
+        size_t cmod_tok_end = 0;
+    };
+    std::unordered_map<std::string, std::vector<ChildInstU>> submod_insts;
+    std::unordered_set<std::string> referenced_mods;
+
+    for (auto& ms : mod_spans) {
+        for (size_t i = ms.body_start_ln; i < ms.end_ln; ++i) {
+            const std::string& raw_ln = lines[i];
+            size_t lead = 0;
+            while (lead < raw_ln.size() && std::isspace(static_cast<unsigned char>(raw_ln[lead]))) ++lead;
+            if (lead >= raw_ln.size()) continue;
+            std::string_view lt(raw_ln.data() + lead, raw_ln.size() - lead);
+            if (starts_with(lt, "//") || starts_with(lt, "/*")) continue;
+            if (!ms.has_own_luts && starts_with(lt, "defparam") && lt.find(".INIT") != std::string_view::npos) {
+                ms.has_own_luts = true;
+                continue;
+            }
+            size_t ce = lead;
+            if (raw_ln[ce] == '\\') {
+                ++ce;
+                while (ce < raw_ln.size() && !std::isspace(static_cast<unsigned char>(raw_ln[ce]))) ++ce;
+            } else {
+                while (ce < raw_ln.size() && (std::isalnum(static_cast<unsigned char>(raw_ln[ce])) || raw_ln[ce] == '_' || raw_ln[ce] == '$')) ++ce;
+            }
+            if (ce > lead && ce < raw_ln.size() && std::isspace(static_cast<unsigned char>(raw_ln[ce]))) {
+                std::string cmod = (raw_ln[lead] == '\\')
+                    ? raw_ln.substr(lead + 1, ce - lead - 1)
+                    : raw_ln.substr(lead, ce - lead);
+                if (mod_idx.count(cmod) && cmod != ms.name) {
+                    size_t k = ce;
+                    while (k < raw_ln.size() && std::isspace(static_cast<unsigned char>(raw_ln[k]))) ++k;
+                    size_t ie = k;
+                    if (ie < raw_ln.size() && raw_ln[ie] == '\\') {
+                        ++ie;
+                        while (ie < raw_ln.size() && !std::isspace(static_cast<unsigned char>(raw_ln[ie]))) ++ie;
+                    } else {
+                        while (ie < raw_ln.size() && (std::isalnum(static_cast<unsigned char>(raw_ln[ie])) || raw_ln[ie] == '_' || raw_ln[ie] == '$')) ++ie;
+                    }
+                    size_t po = ie;
+                    while (po < raw_ln.size() && std::isspace(static_cast<unsigned char>(raw_ln[po]))) ++po;
+                    if (ie > k && po < raw_ln.size() && raw_ln[po] == '(') {
+                        submod_insts[ms.name].push_back(ChildInstU{cmod, i - ms.start_ln, ce});
+                        referenced_mods.insert(cmod);
+                    }
+                }
+            }
+        }
+    }
+
+    std::unordered_map<std::string, int> tree_lut_state; // 0=visiting, 1=false, 2=true
+    std::function<bool(const std::string&)> has_tree_luts = [&](const std::string& mn) -> bool {
+        auto it = tree_lut_state.find(mn);
+        if (it != tree_lut_state.end()) return it->second == 2;
+        tree_lut_state[mn] = 0;
+        bool res = mod_spans[mod_idx.at(mn)].has_own_luts;
+        if (auto sit = submod_insts.find(mn); sit != submod_insts.end()) {
+            for (const auto& ci : sit->second) {
+                if (has_tree_luts(ci.cmod)) res = true;
+            }
+        }
+        tree_lut_state[mn] = res ? 2 : 1;
+        return res;
+    };
+    for (const auto& ms : mod_spans) has_tree_luts(ms.name);
+
+    std::string root_mod = mod_spans.back().name;
+    for (const auto& ms : mod_spans) {
+        if (!referenced_mods.count(ms.name)) root_mod = ms.name;
+    }
+
+    // Dry-run clone & line expansion check
+    std::unordered_map<std::string, int> dry_cnt;
+    size_t extra_lines = 0;
+    int64_t planned_clones = 0;
+    bool depth_exceeded = false;
+    std::function<void(const std::string&, int)> dry_walk = [&](const std::string& mn, int depth) {
+        if (depth > 48) { depth_exceeded = true; return; }
+        if (!has_tree_luts(mn)) return;
+        int c = dry_cnt[mn]++;
+        if (c >= 1) {
+            const auto& ms = mod_spans[mod_idx.at(mn)];
+            extra_lines += (ms.end_ln - ms.start_ln + 2);
+            ++planned_clones;
+        }
+        if (lines.size() + extra_lines > 1800000) return;
+        if (auto sit = submod_insts.find(mn); sit != submod_insts.end()) {
+            for (const auto& ci : sit->second) {
+                if (has_tree_luts(ci.cmod)) dry_walk(ci.cmod, depth + 1);
+            }
+        }
+    };
+    dry_walk(root_mod, 0);
+    if (depth_exceeded || planned_clones == 0 || lines.size() + extra_lines > 1800000) return 0;
+
+    std::unordered_set<std::string> used_names;
+    for (const auto& ms : mod_spans) used_names.insert(ms.name);
+    std::unordered_map<std::string, int> seen_cnt;
+    std::unordered_map<std::string, std::vector<std::string>> primary_blocks;
+    std::vector<std::vector<std::string>> cloned_blocks;
+    int64_t created_clones = 0;
+
+    std::function<std::string(const std::string&)> materialize = [&](const std::string& mn) -> std::string {
+        int idx = seen_cnt[mn]++;
+        std::string sfx;
+        if (idx > 0) {
+            int k_try = idx;
+            while (used_names.count(mn + "__ng_u" + std::to_string(k_try))) ++k_try;
+            sfx = "__ng_u" + std::to_string(k_try);
+            used_names.insert(mn + sfx);
+        }
+        const auto& ms = mod_spans[mod_idx.at(mn)];
+        std::vector<std::string> blk(lines.begin() + static_cast<std::ptrdiff_t>(ms.start_ln),
+                                     lines.begin() + static_cast<std::ptrdiff_t>(ms.end_ln + 1));
+        if (!sfx.empty()) {
+            blk[0].insert(ms.hdr_tok_end, sfx);
+        }
+        if (auto sit = submod_insts.find(mn); sit != submod_insts.end()) {
+            size_t prev_rel = 0;
+            for (const auto& ci : sit->second) {
+                if (!has_tree_luts(ci.cmod)) continue;
+                std::string ch_sfx = materialize(ci.cmod);
+                if (!ch_sfx.empty() && ci.rel_ln > 0 && ci.rel_ln != prev_rel) {
+                    blk[ci.rel_ln].insert(ci.cmod_tok_end, ch_sfx);
+                    prev_rel = ci.rel_ln;
+                }
+            }
+        }
+        if (idx == 0) {
+            primary_blocks[mn] = std::move(blk);
+        } else {
+            cloned_blocks.push_back(std::move(blk));
+            ++created_clones;
+        }
+        return sfx;
+    };
+    materialize(root_mod);
+    if (created_clones == 0) return 0;
+
+    std::unordered_map<size_t, size_t> span_by_start;
+    for (size_t si = 0; si < mod_spans.size(); ++si) span_by_start[mod_spans[si].start_ln] = si;
+
+    std::vector<std::string> out_lines;
+    out_lines.reserve(lines.size() + extra_lines + 16);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        auto sit = span_by_start.find(i);
+        if (sit == span_by_start.end()) {
+            out_lines.push_back(lines[i]);
+            continue;
+        }
+        const auto& ms = mod_spans[sit->second];
+        auto pit = primary_blocks.find(ms.name);
+        if (pit != primary_blocks.end()) {
+            out_lines.insert(out_lines.end(), pit->second.begin(), pit->second.end());
+        } else {
+            out_lines.insert(out_lines.end(),
+                             lines.begin() + static_cast<std::ptrdiff_t>(ms.start_ln),
+                             lines.begin() + static_cast<std::ptrdiff_t>(ms.end_ln + 1));
+        }
+        i = ms.end_ln;
+    }
+    for (const auto& cb : cloned_blocks) {
+        out_lines.emplace_back();
+        out_lines.insert(out_lines.end(), cb.begin(), cb.end());
+    }
+    write_file_text(vg_path, join_strings(out_lines, "\n") + "\n");
+    return created_clones;
 }
 
 int64_t permute_vg_luts_from_routed_delays(
@@ -7592,9 +8084,10 @@ int64_t permute_vg_luts_from_routed_delays(
     std::map<std::string, double>& acc_routed_ns,
     std::map<std::string, double>& crit_pins,
     std::map<std::string, double>& hold_pins,
-    bool crit_only = false
+    bool crit_only = false,
+    bool pre_route_static = false
 ) {
-    if (!file_exists(vg_path) || latest_routed_ns.empty() || fresh_crit_pins.empty()) return 0;
+    if (!file_exists(vg_path) || (!pre_route_static && (latest_routed_ns.empty() || fresh_crit_pins.empty()))) return 0;
     std::string raw_txt = read_file_text(vg_path);
     std::vector<std::string> lines = split_lines(raw_txt);
     if (lines.empty()) return 0;
@@ -7761,7 +8254,7 @@ int64_t permute_vg_luts_from_routed_delays(
         if (pit == mod_prefixes.end() || pit->second.empty()) continue;
         const auto& all_pfxs = pit->second;
         std::string hier_pfx = all_pfxs[0];
-        if (all_pfxs.size() > 1) {
+        if (!pre_route_static && all_pfxs.size() > 1) {
             // For multi-instance submodules (e.g. RGB TMDS channels), select the most critical instance prefix
             // so its critical LUTs can still receive fast I3 pin assignment.
             double best_mc = -1.0;
@@ -8004,21 +8497,30 @@ int64_t permute_vg_luts_from_routed_delays(
             }
         }
 
-        auto wire_delay_ps = [&](const std::string& gw_inst, const std::string& pin_lbl, int32_t b) -> double {
+        auto wire_delay_ps = [&](const std::string& local_inst, const std::string& pin_lbl, int32_t b) -> double {
             if (b < 0 || const_nets.count(b) || ded_zero_nets.count(b)) return 0.0;
-            std::string pkey = gw_inst + "/" + pin_lbl;
-            auto rit = latest_routed_ns.find(pkey);
-            if (rit != latest_routed_ns.end() && rit->second > 0.0) {
-                double w_ns = rit->second;
-                if (!fresh_crit_pins.count(pkey) && !crit_pins.count(pkey)) {
-                    w_ns = std::min(w_ns, 0.62);
+            bool found_any = false;
+            double best_w_ns = 0.0;
+            for (const auto& pfx : all_pfxs) {
+                std::string pkey = (pfx.empty() ? local_inst : (pfx + "/" + local_inst)) + "/" + pin_lbl;
+                auto rit = latest_routed_ns.find(pkey);
+                if (rit != latest_routed_ns.end() && rit->second > 0.0) {
+                    double w_ns = rit->second;
+                    if (!fresh_crit_pins.count(pkey) && !crit_pins.count(pkey)) {
+                        w_ns = std::min(w_ns, 0.62);
+                    }
+                    if (!found_any || w_ns > best_w_ns) {
+                        best_w_ns = w_ns;
+                        found_any = true;
+                    }
                 }
-                return w_ns * 1000.0;
             }
+            if (found_any) return best_w_ns * 1000.0;
             int fo = load_cnt[b];
             return 480.0 + 115.0 * std::log2(1.0 + static_cast<double>(std::min(std::max(fo, 1), 256)));
         };
 
+        const bool mod_crit_only = (!pre_route_static) && (crit_only || all_pfxs.size() > 1);
         std::vector<size_t> perm_cis;
         std::vector<uint16_t> perm_inits;
         std::vector<uint8_t> perm_ks;
@@ -8055,19 +8557,25 @@ int64_t permute_vg_luts_from_routed_delays(
                 for (int j = 0; j < k; ++j) {
                     int32_t b = c.ports[p_idx[j]].bits[0];
                     active[j] = lut_pin_active(truth, k, j);
-                    std::string pkey = c.gw_inst + "/I" + std::to_string(j);
                     if (active[j]) {
                         ++n_act;
-                        at[j] = ((b >= 0) ? net_arr[b] : 0.0) + wire_delay_ps(c.gw_inst, "I" + std::to_string(j), b);
-                        auto fit = fresh_crit_pins.find(pkey);
-                        auto ait = crit_pins.find(pkey);
-                        if (fit != fresh_crit_pins.end()) {
-                            crit_tier[j] = 2;
-                            crit_val[j] = fit->second;
-                            if (j < k - 1) has_subopt_crit = true;
-                        } else if (ait != crit_pins.end()) {
-                            crit_tier[j] = 1;
-                            crit_val[j] = ait->second;
+                        at[j] = ((b >= 0) ? net_arr[b] : 0.0) + wire_delay_ps(c.local_inst, "I" + std::to_string(j), b);
+                        for (const auto& pfx : all_pfxs) {
+                            std::string pkey = (pfx.empty() ? c.local_inst : (pfx + "/" + c.local_inst)) + "/I" + std::to_string(j);
+                            auto fit = fresh_crit_pins.find(pkey);
+                            auto ait = crit_pins.find(pkey);
+                            if (fit != fresh_crit_pins.end()) {
+                                if (2 > crit_tier[j] || (crit_tier[j] == 2 && fit->second > crit_val[j])) {
+                                    crit_tier[j] = 2;
+                                    crit_val[j] = fit->second;
+                                }
+                                if (j < k - 1) has_subopt_crit = true;
+                            } else if (ait != crit_pins.end() && crit_tier[j] < 2) {
+                                if (1 > crit_tier[j] || (crit_tier[j] == 1 && ait->second > crit_val[j])) {
+                                    crit_tier[j] = 1;
+                                    crit_val[j] = ait->second;
+                                }
+                            }
                         }
                     } else {
                         at[j] = -1e9 + static_cast<double>(j);
@@ -8092,9 +8600,11 @@ int64_t permute_vg_luts_from_routed_delays(
                     }
                     bool any_crit = false;
                     for (int j = 0; j < k; ++j) if (crit_tier[j] >= 1) any_crit = true;
-                    bool ok_perm = crit_only
-                        ? (has_subopt_crit || (any_crit && after < before - 35.0))
-                        : (has_subopt_crit || (any_crit && after < before - 25.0) || after < before - 110.0);
+                    bool ok_perm = pre_route_static
+                        ? (after < before - 120.0)
+                        : (mod_crit_only
+                            ? ((has_subopt_crit && after <= before) || (any_crit && after < before - 35.0))
+                            : (has_subopt_crit || (any_crit && after < before - 25.0) || after < before - 180.0));
                     if (non_id && ok_perm) {
                         std::string old_raw[4];
                         int32_t old_b[4];
@@ -8163,7 +8673,7 @@ int64_t permute_vg_luts_from_routed_delays(
                 double out_a = std::max({
                     ((b0 >= 0) ? net_arr[b0] : 0.0) + 195.0,
                     ((b1 >= 0) ? net_arr[b1] : 0.0) + 195.0,
-                    ((bs >= 0) ? (net_arr[bs] + wire_delay_ps(c.gw_inst, "S0", bs)) : 0.0) + 227.0
+                    ((bs >= 0) ? (net_arr[bs] + wire_delay_ps(c.local_inst, "S0", bs)) : 0.0) + 227.0
                 });
                 if (bo >= 0 && out_a > net_arr[bo]) net_arr[bo] = out_a;
             } else if (c.type == "ALU") {
@@ -8172,7 +8682,7 @@ int64_t permute_vg_luts_from_routed_delays(
                     if (vp.bits.empty() || vp.bits[0] < 0) continue;
                     if (vp.pin == "CIN" || vp.pin == "I0" || vp.pin == "I1" || vp.pin == "I3") {
                         int32_t b = vp.bits[0];
-                        base_a = std::max(base_a, net_arr[b] + wire_delay_ps(c.gw_inst, vp.pin, b) + ((vp.pin == "CIN") ? 45.0 : 300.0));
+                        base_a = std::max(base_a, net_arr[b] + wire_delay_ps(c.local_inst, vp.pin, b) + ((vp.pin == "CIN") ? 45.0 : 300.0));
                     }
                 }
                 for (const auto& vp : c.ports) {
@@ -8190,7 +8700,7 @@ int64_t permute_vg_luts_from_routed_delays(
                             int32_t b = vp.bits[pos];
                             if (b >= 0) {
                                 std::string pl = (w == 1) ? apin : (apin + "[" + std::to_string(w - 1 - pos) + "]");
-                                out_a = std::max(out_a, net_arr[b] + wire_delay_ps(c.gw_inst, pl, b) + 520.0);
+                                out_a = std::max(out_a, net_arr[b] + wire_delay_ps(c.local_inst, pl, b) + 520.0);
                             }
                         }
                     }
@@ -8368,7 +8878,7 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
         std::string log_txt = file_exists(path_join(out, "pnr.log")) ? read_file_text(path_join(out, "pnr.log")) : "";
         JsonValue errs = JsonValue::array();
         for (const auto& ln : split_lines(log_txt)) {
-            if (starts_with(ln, "ERROR")) errs.push_back(ln);
+            if (starts_with(ln, "ERROR") && ln.find("(PA2078)") == std::string::npos) errs.push_back(ln);
         }
         result["errors"] = errs;
         std::string wm_parse_err;
@@ -8451,6 +8961,25 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
         return chk;
     };
 
+    int64_t n_uniq_mods = 0;
+    if (physical_profile_path.empty()) {
+        n_uniq_mods = uniquify_vg_multi_instance_modules(netlist);
+        if (n_uniq_mods > 0) {
+            result["netlist_sha256_before"] = sha256_file(netlist);
+            result["uniquified_module_clones"] = n_uniq_mods;
+        }
+        std::map<std::string, double> empty_r1, empty_r2, empty_c, empty_h;
+        const std::map<std::string, double> empty_fc;
+        int64_t n_pre_perm = permute_vg_luts_from_routed_delays(netlist, empty_r1, empty_fc, empty_r2, empty_c, empty_h, false, true);
+        if (n_pre_perm > 0) {
+            result["netlist_sha256_before"] = sha256_file(netlist);
+            result["pass1_static_lut_pin_permutations"] = n_pre_perm;
+        }
+        if ((n_uniq_mods > 0 || n_pre_perm > 0) && file_exists(mapped_vg) && resolve_path(mapped_vg) != resolve_path(netlist)) {
+            copy_file_overwrite(netlist, std::string(mapped_vg));
+        }
+    }
+
     try {
         result["returncode"] = run_worker_pass(clipped_timeout(static_cast<double>(timeout_sec)));
     } catch (const TimeoutError&) {
@@ -8508,7 +9037,7 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
             for (const auto& [k, v] : nfb.hold_pins)  acc_hp[k] = std::round(std::max(acc_hp[k], v) * 1000.0) / 1000.0;
             if (acc_cp.empty() && acc_ci.empty() && acc_hp.empty() && acc_routed.empty()) break;
 
-            if (physical_profile_path.empty() && su_vb > 0 && !latest_routed.empty() && !nfb.crit_pins.empty()) {
+            if (physical_profile_path.empty() && (su_vb > 0 || rc_vb > 0) && !latest_routed.empty() && !nfb.crit_pins.empty()) {
                 int64_t n_perm = permute_vg_luts_from_routed_delays(netlist, latest_routed, nfb.crit_pins, acc_routed, acc_cp, acc_hp, fb_pass >= 3);
                 if (n_perm > 0) {
                     result["netlist_sha256_before"] = sha256_file(netlist);
@@ -8566,7 +9095,11 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
 
             if (p_ok && score_pnr_summary(chk_cand, tr_cand) > best_score) {
                 PassScore new_sc = score_pnr_summary(chk_cand, tr_cand);
-                if (fb_pass == 3 && std::get<2>(new_sc) > std::get<2>(best_score) + 0.012) max_fb_pass = 4;
+                int64_t new_su = chk_cand["violated_endpoints"].is_obj() ? chk_cand["violated_endpoints"]["Setup"].as_i64() : 0;
+                int64_t new_rc = (chk_cand["violated_endpoints"].is_obj() && chk_cand["violated_endpoints"].contains("Recovery")) ? chk_cand["violated_endpoints"]["Recovery"].as_i64() : 0;
+                if (fb_pass == 3 && (std::get<2>(new_sc) > std::get<2>(best_score) + 0.005 || (new_su + new_rc > 0 && new_su + new_rc <= 120))) max_fb_pass = 4;
+                if (fb_pass == 4 && (new_su + new_rc > 0 && new_su + new_rc <= 32)) max_fb_pass = 5;
+                if (fb_pass == 5 && (new_su + new_rc > 0 && new_su + new_rc <= 16)) max_fb_pass = 6;
                 best_score = new_sc;
                 best_pass_idx = fb_pass;
                 checked = chk_cand;
@@ -8588,6 +9121,8 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
                     if (bp.is_file && bp.name != "_best_mapped.vg") copy_file_overwrite(bp.path, path_join(out, bp.name));
                 }
                 if (!tr_cand.empty()) last_tr = tr_cand;
+                if (fb_pass == 3 && p_ok && (su_vb + rc_vb > 0 && su_vb + rc_vb <= 120)) max_fb_pass = 4;
+                if (fb_pass == 4 && p_ok && (su_vb + rc_vb > 0 && su_vb + rc_vb <= 32)) max_fb_pass = 5;
             }
         }
         if (file_exists(path_join(best_backup, "_best_mapped.vg"))) {
@@ -8595,7 +9130,7 @@ std::pair<JsonValue, JsonValue> run_ownpr_full(
         }
         if (physical_profile_path.empty()) {
             result["netlist_sha256_before"] = sha256_file(netlist);
-            if (best_pass_idx >= 2 && file_exists(mapped_vg) && resolve_path(mapped_vg) != resolve_path(netlist)) {
+            if ((best_pass_idx >= 2 || n_uniq_mods > 0) && file_exists(mapped_vg) && resolve_path(mapped_vg) != resolve_path(netlist)) {
                 copy_file_overwrite(netlist, std::string(mapped_vg));
             }
         }

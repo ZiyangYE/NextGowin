@@ -2,7 +2,9 @@
 
 #include <charconv>
 #include <deque>
+#include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <unordered_set>
 
@@ -1419,6 +1421,122 @@ JsonValue run_abc_cec(std::string_view original_blif, std::string_view mapped_bl
 
 namespace {
 
+int blif_node_xor_inv(const BlifNode& nd) {
+    const size_t k = nd.inputs.size();
+    if (k == 2) {
+        if (nd.truth == 0x6ULL) return 0;
+        if (nd.truth == 0x9ULL) return 1;
+    } else if (k == 3) {
+        if (nd.truth == 0x96ULL) return 0;
+        if (nd.truth == 0x69ULL) return 1;
+    } else if (k == 4) {
+        if (nd.truth == 0x6996ULL) return 0;
+        if (nd.truth == 0x9669ULL) return 1;
+    }
+    return -1;
+}
+
+std::pair<BlifNetwork, bool> canonicalize_blif_xor_trees(const BlifNetwork& net) {
+    std::unordered_map<std::string, size_t> node_by_out;
+    node_by_out.reserve(net.nodes.size());
+    std::unordered_map<std::string, int> xor_inv;
+    std::unordered_set<std::string> existing_sigs(net.inputs.begin(), net.inputs.end());
+    existing_sigs.insert(net.outputs.begin(), net.outputs.end());
+    for (size_t i = 0; i < net.nodes.size(); ++i) {
+        const auto& nd = net.nodes[i];
+        node_by_out[nd.output] = i;
+        existing_sigs.insert(nd.output);
+        int xp = blif_node_xor_inv(nd);
+        if (xp >= 0) xor_inv.emplace(nd.output, xp);
+    }
+    if (xor_inv.empty()) return {net, false};
+
+    bool any_multi_level_xor = false;
+    for (const auto& [out_s, _] : xor_inv) {
+        const auto& nd = net.nodes[node_by_out[out_s]];
+        if (nd.inputs.size() >= 3) { any_multi_level_xor = true; break; }
+        for (const auto& inp : nd.inputs) {
+            if (xor_inv.count(inp)) { any_multi_level_xor = true; break; }
+        }
+        if (any_multi_level_xor) break;
+    }
+    if (!any_multi_level_xor) return {net, false};
+
+    struct LinForm {
+        std::vector<std::string> terms;
+        int inv = 0;
+    };
+    std::unordered_map<std::string, LinForm> memo;
+    std::unordered_set<std::string> visiting;
+    std::function<LinForm(const std::string&)> get_lin = [&](const std::string& sig) -> LinForm {
+        if (auto mit = memo.find(sig); mit != memo.end()) return mit->second;
+        auto xit = xor_inv.find(sig);
+        if (xit == xor_inv.end() || visiting.count(sig)) {
+            return LinForm{{sig}, 0};
+        }
+        visiting.insert(sig);
+        const auto& nd = net.nodes[node_by_out[sig]];
+        std::set<std::string> acc;
+        int inv = xit->second;
+        for (const auto& x : nd.inputs) {
+            LinForm sub = get_lin(x);
+            inv ^= sub.inv;
+            for (const auto& t : sub.terms) {
+                auto it = acc.find(t);
+                if (it != acc.end()) acc.erase(it);
+                else acc.insert(t);
+            }
+        }
+        visiting.erase(sig);
+        LinForm res{std::vector<std::string>(acc.begin(), acc.end()), inv};
+        memo.emplace(sig, res);
+        return res;
+    };
+
+    BlifNetwork out_net;
+    out_net.inputs = net.inputs;
+    out_net.outputs = net.outputs;
+    out_net.nodes.reserve(net.nodes.size() * 2);
+    std::map<std::pair<std::string, std::string>, std::string> pair_cache;
+    int64_t seq = 0;
+
+    for (const auto& nd : net.nodes) {
+        if (!xor_inv.count(nd.output)) {
+            out_net.nodes.push_back(nd);
+            continue;
+        }
+        LinForm lf = get_lin(nd.output);
+        if (lf.terms.empty()) {
+            out_net.nodes.push_back(BlifNode{{}, nd.output, lf.inv ? 1ULL : 0ULL, 0, false});
+        } else if (lf.terms.size() == 1) {
+            out_net.nodes.push_back(BlifNode{{lf.terms[0]}, nd.output, lf.inv ? 1ULL : 2ULL, 0, false});
+        } else {
+            std::string cur = lf.terms[0];
+            for (size_t idx = 1; idx < lf.terms.size(); ++idx) {
+                const std::string& nxt = lf.terms[idx];
+                bool is_last = (idx + 1 == lf.terms.size());
+                if (!is_last) {
+                    auto pkey = std::make_pair(cur, nxt);
+                    auto pit = pair_cache.find(pkey);
+                    if (pit != pair_cache.end()) {
+                        cur = pit->second;
+                        continue;
+                    }
+                    std::string tnm;
+                    do { tnm = "_ng_cxor_" + std::to_string(seq++); } while (existing_sigs.count(tnm));
+                    existing_sigs.insert(tnm);
+                    pair_cache.emplace(std::move(pkey), tnm);
+                    out_net.nodes.push_back(BlifNode{{cur, nxt}, tnm, 0x6ULL, 0, false});
+                    cur = std::move(tnm);
+                } else {
+                    out_net.nodes.push_back(BlifNode{{cur, nxt}, nd.output, lf.inv ? 0x9ULL : 0x6ULL, 0, false});
+                }
+            }
+        }
+    }
+    return {std::move(out_net), true};
+}
+
 BlifNetwork extract_cone_slice(const BlifNetwork& net, const std::vector<std::string>& slice_outs, const std::unordered_map<std::string, size_t>& drv_map) {
     std::vector<uint8_t> keep(net.nodes.size(), 0);
     std::deque<size_t> q;
@@ -1466,8 +1584,34 @@ JsonValue parallel_sliced_cec(const BlifNetwork& net_a, const BlifNetwork& net_b
         throw std::runtime_error("Mismatched CEC primary I/O order between before and after networks");
     }
 
+    auto [can_a, did_can_a] = canonicalize_blif_xor_trees(net_a);
+    auto [can_b, did_can_b] = canonicalize_blif_xor_trees(net_b);
+    const bool use_can = did_can_a || did_can_b;
+    const BlifNetwork& use_a = use_can ? can_a : net_a;
+    const BlifNetwork& use_b = use_can ? can_b : net_b;
+
     if (net_a.outputs.size() <= 2500) {
-        return run_abc_cec(a_path, b_path, path_join(folder, "cec.log"), timeout_sec);
+        if (!use_can) {
+            return run_abc_cec(a_path, b_path, path_join(folder, "cec.log"), timeout_sec);
+        }
+        std::string ref_hash = sha256_file(a_path);
+        std::string cand_hash = sha256_file(b_path);
+        std::string ca_path = path_join(folder, "_can_before.blif");
+        std::string cb_path = path_join(folder, "_can_after.blif");
+        write_blif_fast(ca_path, use_a, true);
+        write_blif_fast(cb_path, use_b, true);
+        JsonValue res = run_abc_cec(ca_path, cb_path, path_join(folder, "cec.log"), timeout_sec);
+        remove_file_if_exists(ca_path);
+        remove_file_if_exists(cb_path);
+        bool unchanged = (sha256_file(a_path) == ref_hash) && (sha256_file(b_path) == cand_hash);
+        res["reference_sha256"] = ref_hash;
+        res["candidate_sha256"] = cand_hash;
+        res["inputs_unchanged"] = unchanged;
+        if (!unchanged) {
+            res["equivalent"] = false;
+            res["status"] = "error";
+        }
+        return res;
     }
 
     std::string ref_hash = sha256_file(a_path);
@@ -1476,18 +1620,18 @@ JsonValue parallel_sliced_cec(const BlifNetwork& net_a, const BlifNetwork& net_b
 
     unsigned int hw = hardware_threads();
     size_t num_slices = std::min<size_t>(8, std::max<size_t>(2, hw / 2));
-    size_t slice_sz = (net_a.outputs.size() + num_slices - 1) / num_slices;
+    size_t slice_sz = (use_a.outputs.size() + num_slices - 1) / num_slices;
     std::vector<std::vector<std::string>> slices;
-    for (size_t i = 0; i < net_a.outputs.size(); i += slice_sz) {
-        size_t end_i = std::min(net_a.outputs.size(), i + slice_sz);
-        slices.emplace_back(net_a.outputs.begin() + i, net_a.outputs.begin() + end_i);
+    for (size_t i = 0; i < use_a.outputs.size(); i += slice_sz) {
+        size_t end_i = std::min(use_a.outputs.size(), i + slice_sz);
+        slices.emplace_back(use_a.outputs.begin() + i, use_a.outputs.begin() + end_i);
     }
 
     std::unordered_map<std::string, size_t> drv_a, drv_b;
-    drv_a.reserve(net_a.nodes.size());
-    drv_b.reserve(net_b.nodes.size());
-    for (size_t i = 0; i < net_a.nodes.size(); ++i) drv_a[net_a.nodes[i].output] = i;
-    for (size_t i = 0; i < net_b.nodes.size(); ++i) drv_b[net_b.nodes[i].output] = i;
+    drv_a.reserve(use_a.nodes.size());
+    drv_b.reserve(use_b.nodes.size());
+    for (size_t i = 0; i < use_a.nodes.size(); ++i) drv_a[use_a.nodes[i].output] = i;
+    for (size_t i = 0; i < use_b.nodes.size(); ++i) drv_b[use_b.nodes[i].output] = i;
 
     struct SliceOut {
         JsonValue res;
@@ -1505,8 +1649,8 @@ JsonValue parallel_sliced_cec(const BlifNetwork& net_a, const BlifNetwork& net_b
             std::string sb = path_join(folder, "_slice_" + std::to_string(si) + "_after.blif");
             std::string slog = path_join(folder, "_slice_" + std::to_string(si) + "_cec.log");
             try {
-                BlifNetwork sub_a = extract_cone_slice(net_a, slices[si], drv_a);
-                BlifNetwork sub_b = extract_cone_slice(net_b, slices[si], drv_b);
+                BlifNetwork sub_a = extract_cone_slice(use_a, slices[si], drv_a);
+                BlifNetwork sub_b = extract_cone_slice(use_b, slices[si], drv_b);
                 write_blif_fast(sa, sub_a, true);
                 write_blif_fast(sb, sub_b, true);
 

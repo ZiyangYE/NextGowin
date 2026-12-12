@@ -715,7 +715,7 @@ JsonValue complete_output_ports(RtlilDesign& design) {
                     }
                     continue;
                 }
-                if (prow.direction != "output" && is_module_blackbox(child)) continue;
+                if (prow.direction != "output" && is_module_blackbox(child) && cell.type != "GTR12_QUAD") continue;
                 if (prow.direction == "input") {
                     cell.connections.set(port, std::vector<SigBit>(prow.bits.size(), SIG_0));
                     cell.port_directions.set(port, "input");
@@ -2347,35 +2347,61 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
         JsonValue copies = JsonValue::array();
         for (const auto& cname : module.cells.keys()) {
             const RtlilCell& c = module.cells.at(cname);
-            if (c.type != "DFFRE" && c.type != "DFFSE" && c.type != "DFFCE" && c.type != "DFFPE") continue;
+            static const std::unordered_set<std::string> kRepDffTypes = {
+                "DFF", "DFFE", "DFFC", "DFFCE", "DFFP", "DFFPE", "DFFR", "DFFRE", "DFFS", "DFFSE",
+                "DFFN", "DFFNE", "DFFNC", "DFFNCE", "DFFNP", "DFFNPE", "DFFNR", "DFFNRE", "DFFNS", "DFFNSE"
+            };
+            if (!kRepDffTypes.count(c.type)) continue;
             if (is_preserved_ff_attrs(c.attributes)) continue;
             const auto* qbs = c.connections.find_ptr("Q");
             if (!qbs || qbs->size() != 1) continue;
             SigBit q = (*qbs)[0];
-            if (non_output_boundary.count(q)) continue;
+            if (q < 0 || non_output_boundary.count(q) || keep_bits.count(q)) continue;
 
             const auto& sinks = loads[q];
-            int64_t ext_fo = bit_ext_loads[q];
-            int64_t total_fo = static_cast<int64_t>(sinks.size()) + ext_fo;
-            if (total_fo <= 2 * limit || sinks.empty()) continue;
-
+            if (sinks.empty()) continue;
+            size_t async_ctrl_cnt = 0;
             bool bad_sink = false;
             for (const auto& sk : sinks) {
                 std::string pu = to_upper_ascii(sk.pin);
                 const std::string& st = module.cells.at(sk.cell).type;
-                if (starts_with(pu, "CLK") || pu == "CLEAR" || pu == "PRESET"
-                    || ((pu == "RESET" || pu == "SET") && st != "DFFRE" && st != "DFFSE")) {
-                    bad_sink = true;
-                    break;
+                if (starts_with(pu, "CLK")) { bad_sink = true; break; }
+                if (pu == "CLEAR" || pu == "PRESET") {
+                    if (sk.cell == cname || !starts_with(st, "DFF")) { bad_sink = true; break; }
+                    ++async_ctrl_cnt;
+                } else if (pu == "RESET" || pu == "SET") {
+                    if (sk.cell == cname || (st != "DFFRE" && st != "DFFSE" && st != "DFFR" && st != "DFFS"
+                        && st != "DFFNRE" && st != "DFFNSE" && st != "DFFNR" && st != "DFFNS")) {
+                        bad_sink = true;
+                        break;
+                    }
                 }
             }
             if (bad_sink) continue;
 
-            int max_total_groups = -1;
+            bool is_async_rst_reg = (async_ctrl_cnt >= 32);
+            static const std::unordered_set<std::string> kPosSyncRepDffTypes = {
+                "DFF", "DFFE", "DFFC", "DFFCE", "DFFP", "DFFPE", "DFFR", "DFFRE", "DFFS", "DFFSE"
+            };
+            if (!is_async_rst_reg && !kPosSyncRepDffTypes.count(c.type)) {
+                continue;
+            }
+            int64_t ext_fo = bit_ext_loads[q];
+            int64_t total_fo = static_cast<int64_t>(sinks.size()) + ext_fo;
             const auto* d_bits = c.connections.find_ptr("D");
-            if (d_bits && d_bits->size() == 1 && (*d_bits)[0] >= 0) {
-                double d_arr = comb_t.net_arr[(*d_bits)[0]];
-                double q_rem = comb_t.net_rem[q];
+            double d_arr_val = (d_bits && d_bits->size() == 1 && (*d_bits)[0] >= 0) ? comb_t.net_arr[(*d_bits)[0]] : 0.0;
+            double q_rem_val = comb_t.net_rem[q];
+            bool is_high_fo_crit_reg = (!is_async_rst_reg && boundary_bits.count(q) == 0 &&
+                                        total_fo >= 88 && q_rem_val >= 800.0 && d_arr_val <= 1800.0);
+            bool is_pipe_crit_reg = (!is_async_rst_reg && boundary_bits.count(q) == 0 &&
+                                     total_fo >= 44 && q_rem_val >= 2200.0 && d_arr_val <= 500.0);
+            bool is_crit_launch_reg = (is_high_fo_crit_reg || is_pipe_crit_reg);
+            if (!is_async_rst_reg && !is_crit_launch_reg && total_fo < 2 * limit) continue;
+
+            int max_total_groups = -1;
+            if (!is_async_rst_reg && !is_crit_launch_reg && d_bits && d_bits->size() == 1 && (*d_bits)[0] >= 0) {
+                double d_arr = d_arr_val;
+                double q_rem = q_rem_val;
                 if (d_arr >= 1600.0 && d_arr > q_rem + 500.0) {
                     // Very high-fanout registers (e.g. >=256 sinks) inflate their own feedback d_arr via wire_ps(q);
                     // replicating them into bounded groups shrinks both outgoing fanout and self-feedback delay.
@@ -2387,13 +2413,13 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
             }
 
             bool has_retained_root = boundary_bits.count(q) > 0;
-            if (!has_retained_root) {
+            if (!has_retained_root && !is_async_rst_reg) {
                 for (const auto& sk : sinks) {
                     std::string pu = to_upper_ascii(sk.pin);
                     if (pu == "RESET" || pu == "SET") { has_retained_root = true; break; }
                 }
             }
-            if (has_retained_root) {
+            if (has_retained_root && !is_async_rst_reg) {
                 if (c.type != "DFFRE" && c.type != "DFFSE") continue;
                 const auto* clk_bits = c.connections.find_ptr("CLK");
                 if (!d_bits || d_bits->size() != 1 || (*d_bits)[0] < 0 || !clk_bits || clk_bits->size() != 1) continue;
@@ -2407,12 +2433,17 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
             std::vector<SinkPin> data_sinks;
             for (const auto& sk : sinks) {
                 std::string pu = to_upper_ascii(sk.pin);
-                if (pu == "CLK" || pu == "CLKA" || pu == "CLKB" || pu == "RESET" || pu == "SET" || pu == "CLEAR" || pu == "PRESET") continue;
+                if (pu == "CLK" || pu == "CLKA" || pu == "CLKB") continue;
+                if (!is_async_rst_reg && (pu == "RESET" || pu == "SET" || pu == "CLEAR" || pu == "PRESET")) continue;
                 if (starts_with(module.cells.at(sk.cell).type, "MUX2_LUT") && (sk.pin == "I0" || sk.pin == "I1")) continue;
                 data_sinks.push_back(sk);
             }
             if (data_sinks.size() < 8) continue;
-            if (!has_retained_root && static_cast<int>(data_sinks.size()) <= 2 * limit) continue;
+            int local_lim = is_async_rst_reg ? std::min(limit, 28)
+                          : (is_high_fo_crit_reg ? 32 : (is_pipe_crit_reg ? 26 : limit));
+            if (is_high_fo_crit_reg) max_total_groups = 4;
+            else if (is_pipe_crit_reg) max_total_groups = 2;
+            if (!has_retained_root && static_cast<int>(data_sinks.size()) < ((is_async_rst_reg || is_crit_launch_reg) ? (local_lim + 1) : (2 * limit))) continue;
 
             char init_ch = 0;
             if (auto iit = initial.find(q); iit != initial.end()) init_ch = iit->second;
@@ -2425,7 +2456,8 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
                 if (!ok01) continue;
             }
             if (init_ch == 0) {
-                init_ch = !pi_trim.empty() ? pi_trim.back() : ((c.type == "DFFSE" || c.type == "DFFPE") ? '1' : '0');
+                bool def_one = (c.type.find('S') != std::string::npos || c.type.find('P') != std::string::npos);
+                init_ch = !pi_trim.empty() ? pi_trim.back() : (def_one ? '1' : '0');
             }
 
             std::unordered_map<std::string, std::vector<std::pair<std::string, int>>> by_cell;
@@ -2439,8 +2471,8 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
             });
 
             int eff_lim = (max_total_groups > 0)
-                ? std::max(limit, static_cast<int>((data_sinks.size() + max_total_groups - 1) / max_total_groups))
-                : limit;
+                ? std::max(local_lim, static_cast<int>((data_sinks.size() + max_total_groups - 1) / max_total_groups))
+                : local_lim;
 
             using Group = std::vector<std::pair<std::string, std::vector<std::pair<std::string, int>>>>;
             std::vector<Group> groups;
@@ -2459,7 +2491,7 @@ std::pair<RtlilDesign, JsonValue> optimize_native_json(const RtlilDesign& src_de
             }
             if (!cur_grp.empty()) groups.push_back(std::move(cur_grp));
 
-            size_t start_g = (has_retained_root && (ext_fo + static_cast<int64_t>(sinks.size() - data_sinks.size())) >= limit) ? 0u : 1u;
+            size_t start_g = (has_retained_root && (ext_fo + static_cast<int64_t>(sinks.size() - data_sinks.size())) >= local_lim) ? 0u : 1u;
             if (start_g >= groups.size()) continue;
 
             RtlilCell orig_cell = module.cells.at(cname);
@@ -2795,8 +2827,21 @@ std::pair<RtlilDesign, JsonValue> replicate_native_luts(
                 }
             }
         }
-        std::unordered_set<SigBit> boundary;
-        for (const auto& [_, pr] : m.ports) for (SigBit b : pr.bits) boundary.insert(b);
+        std::unordered_set<SigBit> boundary, in_boundary;
+        for (const auto& [_, pr] : m.ports) {
+            for (SigBit b : pr.bits) {
+                if (b >= 0) {
+                    boundary.insert(b);
+                    if (pr.direction != "output") in_boundary.insert(b);
+                }
+            }
+        }
+        std::unordered_set<SigBit> keep_bits;
+        for (const auto& [_, nr] : m.netnames) {
+            if (is_attr_truthy(nr.attributes, "keep")) {
+                for (SigBit b : nr.bits) if (b >= 0) keep_bits.insert(b);
+            }
+        }
 
         int64_t base = 0;
         for (const auto& [_, c] : m.cells) {
@@ -2875,7 +2920,7 @@ std::pair<RtlilDesign, JsonValue> replicate_native_luts(
             if (c.type != "LUT1" && c.type != "LUT2" && c.type != "LUT3" && c.type != "LUT4") return false;
             if (is_attr_truthy(c.attributes, "keep") && !is_attr_truthy(c.attributes, "ng_generated")) return false;
             SigBit q = c.connections.at("F")[0];
-            if (q < 0 || boundary.count(q)) return false;
+            if (q < 0 || boundary.count(q) || keep_bits.count(q)) return false;
             int k = c.type.back() - '0';
             uint64_t truth = parse_bin_u64(c.parameters.at("INIT"));
             if (truth == 0ULL || truth == ((1ULL << (1 << k)) - 1ULL)) return false;
@@ -2885,8 +2930,8 @@ std::pair<RtlilDesign, JsonValue> replicate_native_luts(
                 const RtlilCell& ch_c = m.cells.at(sk.child);
                 std::string pu = to_upper_ascii(sk.pin);
                 if (ch_c.port_directions.value_or(sk.pin, "") != "input"
-                    || pu == "CLK" || pu == "CLKA" || pu == "CLKB" || pu == "CLKIN" || pu == "CLEAR" || pu == "PRESET"
-                    || starts_with(pu, "CLK")) {
+                    || pu == "CLK" || pu == "CLKA" || pu == "CLKB" || pu == "CLKIN"
+                    || pu == "CLEAR" || pu == "PRESET" || starts_with(pu, "CLK")) {
                     return false;
                 }
                 if ((pu == "RESET" || pu == "SET") && ch_c.type != "DFFRE" && ch_c.type != "DFFSE") return false;
@@ -2956,6 +3001,280 @@ std::pair<RtlilDesign, JsonValue> replicate_native_luts(
             }
             return created;
         };
+
+        // Helper for connected data-path local-ball partitioning of async CLEAR/PRESET sinks:
+        // Keeps directly connected pipeline FFs in the same reset cluster so local reset LUT buffers
+        // never tether a pipeline FF to an unrelated alphabetical neighbor cluster across the die.
+        std::unordered_map<std::string, std::vector<std::string>> data_adj;
+        bool data_adj_ready = false;
+        auto ensure_data_adj = [&]() {
+            if (data_adj_ready) return;
+            data_adj_ready = true;
+            std::unordered_map<SigBit, std::vector<std::string>> bit_cells;
+            for (const auto& cname : m.cells.keys()) {
+                const auto& c = m.cells.at(cname);
+                for (const auto& [pn, bs] : c.connections) {
+                    std::string pu = to_upper_ascii(pn);
+                    if (starts_with(pu, "CLK") || pu == "CE" || pu == "CLEAR" || pu == "PRESET" || pu == "RESET" || pu == "SET") continue;
+                    for (SigBit sb : bs) {
+                        if (sb >= 0) bit_cells[sb].push_back(cname);
+                    }
+                }
+            }
+            for (auto& [_, cs] : bit_cells) {
+                std::sort(cs.begin(), cs.end());
+                cs.erase(std::unique(cs.begin(), cs.end()), cs.end());
+                if (cs.size() < 2 || cs.size() > 24) continue;
+                for (size_t i = 0; i < cs.size(); ++i) {
+                    for (size_t j = 0; j < cs.size(); ++j) {
+                        if (i != j) data_adj[cs[i]].push_back(cs[j]);
+                    }
+                }
+            }
+            for (auto& [_, nbrs] : data_adj) {
+                std::sort(nbrs.begin(), nbrs.end());
+                nbrs.erase(std::unique(nbrs.begin(), nbrs.end()), nbrs.end());
+            }
+        };
+        auto partition_async_sinks_connected = [&](
+            const std::unordered_map<std::string, std::vector<std::pair<std::string, int>>>& grouped,
+            size_t total_async_sinks,
+            int count
+        ) -> std::vector<Grp> {
+            ensure_data_adj();
+            std::vector<std::string> seeds;
+            seeds.reserve(grouped.size());
+            for (const auto& [ch, _] : grouped) seeds.push_back(ch);
+            std::sort(seeds.begin(), seeds.end(), [&](const std::string& a, const std::string& b_ch) {
+                const auto& aa = affinity(a);
+                const auto& ab = affinity(b_ch);
+                if (aa != ab) return aa < ab;
+                return a < b_ch;
+            });
+            int target = static_cast<int>((total_async_sinks + std::max(1, count) - 1) / std::max(1, count));
+            std::unordered_set<std::string> unassigned(seeds.begin(), seeds.end());
+            std::vector<Grp> groups;
+            groups.reserve(static_cast<size_t>(std::max(1, count)));
+            for (const auto& seed : seeds) {
+                if (!unassigned.count(seed)) continue;
+                if (static_cast<int>(groups.size()) >= count && !groups.empty()) {
+                    groups.back().emplace_back(seed, grouped.at(seed));
+                    unassigned.erase(seed);
+                    continue;
+                }
+                Grp grp;
+                int weight = static_cast<int>(grouped.at(seed).size());
+                grp.emplace_back(seed, grouped.at(seed));
+                unassigned.erase(seed);
+                std::deque<std::string> bfs_q{seed};
+                std::unordered_set<std::string> vis{seed};
+                while (!bfs_q.empty() && weight < target) {
+                    std::string u = std::move(bfs_q.front());
+                    bfs_q.pop_front();
+                    auto ait = data_adj.find(u);
+                    if (ait == data_adj.end()) continue;
+                    for (const auto& v : ait->second) {
+                        if (!vis.insert(v).second) continue;
+                        if (unassigned.count(v)) {
+                            const auto& pins = grouped.at(v);
+                            grp.emplace_back(v, pins);
+                            unassigned.erase(v);
+                            weight += static_cast<int>(pins.size());
+                            if (weight >= target) break;
+                        }
+                        bfs_q.push_back(v);
+                    }
+                }
+                groups.push_back(std::move(grp));
+            }
+            return groups;
+        };
+
+        // Stage 0A: Zero-extra-level LUT cloning for internal LUT1..4 driving >= 24 async CLEAR/PRESET sinks
+        // (including LUTs whose output bit ALSO drives a module output port, keeping groups[0] + non-async sinks
+        // + output port on the original LUT so module interfaces stay 100% intact).
+        {
+            std::vector<std::string> async_lut_cands;
+            for (const auto& [cn, c] : m.cells) {
+                if (c.type != "LUT1" && c.type != "LUT2" && c.type != "LUT3" && c.type != "LUT4") continue;
+                if (is_attr_truthy(c.attributes, "keep") && !is_attr_truthy(c.attributes, "ng_generated")) continue;
+                const auto* fbs = c.connections.find_ptr("F");
+                if (!fbs || fbs->size() != 1 || (*fbs)[0] < 0 || keep_bits.count((*fbs)[0])) continue;
+                SigBit q = (*fbs)[0];
+                auto lit = loads.find(q);
+                if (lit == loads.end() || lit->second.size() < 24) continue;
+                bool has_clk_sink = false;
+                size_t async_cnt = 0;
+                for (const auto& sk : lit->second) {
+                    std::string pu = to_upper_ascii(sk.pin);
+                    if (pu == "CLK" || pu == "CLKA" || pu == "CLKB" || pu == "CLKIN" || starts_with(pu, "CLK")) {
+                        has_clk_sink = true;
+                        break;
+                    }
+                    if (pu == "CLEAR" || pu == "PRESET") ++async_cnt;
+                }
+                if (!has_clk_sink && async_cnt >= 24) async_lut_cands.push_back(cn);
+            }
+            std::sort(async_lut_cands.begin(), async_lut_cands.end());
+            for (const auto& cn : async_lut_cands) {
+                const RtlilCell orig_c = m.cells.at(cn);
+                SigBit q = orig_c.connections.at("F")[0];
+                std::vector<SinkItem> async_sinks, kept_sinks;
+                for (const auto& sk : loads[q]) {
+                    std::string pu = to_upper_ascii(sk.pin);
+                    if (pu == "CLEAR" || pu == "PRESET") async_sinks.push_back(sk);
+                    else kept_sinks.push_back(sk);
+                }
+                if (async_sinks.size() < 24) continue;
+                constexpr int ASYNC_LUT_TARGET = 24;
+                int count = std::min<int>(24, static_cast<int>((async_sinks.size() + ASYNC_LUT_TARGET - 1) / ASYNC_LUT_TARGET));
+                if (count < 2) continue;
+                std::unordered_map<std::string, std::vector<std::pair<std::string, int>>> grouped;
+                for (const auto& sk : async_sinks) grouped[sk.child].emplace_back(sk.pin, sk.idx);
+                if (grouped.size() < 2) continue;
+                std::vector<Grp> groups = partition_async_sinks_connected(grouped, async_sinks.size(), count);
+                bool keep_root_free_for_port = boundary.count(q) > 0;
+                size_t start_gi = keep_root_free_for_port ? 0u : 1u;
+                if (groups.size() <= start_gi) continue;
+                int64_t needed = static_cast<int64_t>(groups.size() - start_gi);
+                if (budget < needed) {
+                    int64_t grant = needed - std::max<int64_t>(0, budget);
+                    budget += grant;
+                    total_budget += grant;
+                }
+                size_t orig_fo = loads[q].size();
+                if (!keep_root_free_for_port) {
+                    for (const auto& [ch, ps] : groups[0]) {
+                        for (const auto& [p, idx] : ps) kept_sinks.push_back(SinkItem{ch, p, idx});
+                    }
+                }
+                loads[q] = std::move(kept_sinks);
+                for (size_t gi = start_gi; gi < groups.size(); ++gi) {
+                    const auto& group = groups[gi];
+                    if (group.empty() || budget <= 0) break;
+                    int seq = ++clone_seq[cn];
+                    std::string cname = cn + "_ng_logic_replica_" + std::to_string(seq);
+                    while (m.cells.contains(cname)) cname = cn + "_ng_logic_replica_" + std::to_string(++clone_seq[cn]);
+                    SigBit out_bit = ++maximum;
+                    RtlilCell clone = orig_c;
+                    clone.connections.set("F", {out_bit});
+                    clone.attributes.set("keep", "1");
+                    clone.attributes.set("ng_generated", "1");
+                    for (const auto& [p, bs] : clone.connections) {
+                        if (clone.port_directions.value_or(p, "") == "input") {
+                            for (size_t i = 0; i < bs.size(); ++i) loads[bs[i]].push_back(SinkItem{cname, p, static_cast<int>(i)});
+                        }
+                    }
+                    m.cells.set(cname, std::move(clone));
+                    int64_t g_sinks = 0;
+                    for (const auto& [ch, ps] : group) {
+                        for (const auto& [p, idx] : ps) {
+                            auto& cv = m.cells.at(ch).connections.at(p);
+                            if (cv[static_cast<size_t>(idx)] != q) throw std::runtime_error("Async LUT sink partition was not disjoint");
+                            cv[static_cast<size_t>(idx)] = out_bit;
+                            loads[out_bit].push_back(SinkItem{ch, p, idx});
+                            ++g_sinks;
+                        }
+                    }
+                    JsonValue cr = JsonValue::object();
+                    cr["source"] = cn;
+                    cr["clone"] = cname;
+                    cr["sinks"] = g_sinks;
+                    cr["original_fanout"] = static_cast<int64_t>(orig_fo);
+                    copies.push_back(std::move(cr));
+                    --budget;
+                }
+            }
+        }
+
+        // Stage 0B: Local branch buffering for high-fanout (>= 20) async CLEAR/PRESET module inputs
+        {
+            std::vector<SigBit> async_in_cands;
+            for (SigBit b : in_boundary) {
+                if (b < 0 || keep_bits.count(b)) continue;
+                auto lit = loads.find(b);
+                if (lit == loads.end() || lit->second.size() < 20) continue;
+                bool has_clk_sink = false;
+                size_t async_cnt = 0;
+                for (const auto& sk : lit->second) {
+                    std::string pu = to_upper_ascii(sk.pin);
+                    if (pu == "CLK" || pu == "CLKA" || pu == "CLKB" || pu == "CLKIN" || starts_with(pu, "CLK")) {
+                        has_clk_sink = true;
+                        break;
+                    }
+                    if (pu == "CLEAR" || pu == "PRESET") ++async_cnt;
+                }
+                if (!has_clk_sink && async_cnt >= 20) async_in_cands.push_back(b);
+            }
+            std::sort(async_in_cands.begin(), async_in_cands.end());
+            int buf_seq = 0;
+            for (SigBit b : async_in_cands) {
+                std::vector<SinkItem> async_sinks, kept_sinks;
+                for (const auto& sk : loads[b]) {
+                    std::string pu = to_upper_ascii(sk.pin);
+                    if (pu == "CLEAR" || pu == "PRESET") async_sinks.push_back(sk);
+                    else kept_sinks.push_back(sk);
+                }
+                if (async_sinks.size() < 20) continue;
+                constexpr int ASYNC_BRANCH_TARGET = 28;
+                int count = std::min<int>(20, std::max<int>(1, static_cast<int>((async_sinks.size() + ASYNC_BRANCH_TARGET - 1) / ASYNC_BRANCH_TARGET)));
+                std::unordered_map<std::string, std::vector<std::pair<std::string, int>>> grouped;
+                for (const auto& sk : async_sinks) grouped[sk.child].emplace_back(sk.pin, sk.idx);
+                if (grouped.empty()) continue;
+                std::vector<Grp> groups = partition_async_sinks_connected(grouped, async_sinks.size(), count);
+                if (groups.empty()) continue;
+                int64_t needed = static_cast<int64_t>(groups.size());
+                if (budget < needed) {
+                    int64_t grant = needed - std::max<int64_t>(0, budget);
+                    budget += grant;
+                    total_budget += grant;
+                }
+                size_t orig_fo = loads[b].size();
+                loads[b] = std::move(kept_sinks);
+                for (size_t gi = 0; gi < groups.size(); ++gi) {
+                    const auto& group = groups[gi];
+                    if (group.empty() || budget <= 0) break;
+                    std::string cname = "ng_async_rst_buf_" + std::to_string(++buf_seq);
+                    while (m.cells.contains(cname)) cname = "ng_async_rst_buf_" + std::to_string(++buf_seq);
+                    SigBit out_bit = ++maximum;
+                    RtlilCell buf;
+                    buf.type = "LUT4";
+                    buf.parameters.set("INIT", "1111111100000000");
+                    buf.attributes.set("keep", "1");
+                    buf.attributes.set("ng_generated", "1");
+                    buf.port_directions.set("I0", "input");
+                    buf.port_directions.set("I1", "input");
+                    buf.port_directions.set("I2", "input");
+                    buf.port_directions.set("I3", "input");
+                    buf.port_directions.set("F", "output");
+                    buf.connections.set("I0", {SIG_0});
+                    buf.connections.set("I1", {SIG_0});
+                    buf.connections.set("I2", {SIG_0});
+                    buf.connections.set("I3", {b});
+                    buf.connections.set("F", {out_bit});
+                    loads[b].push_back(SinkItem{cname, "I3", 0});
+                    m.cells.set(cname, std::move(buf));
+
+                    int64_t g_sinks = 0;
+                    for (const auto& [ch, ps] : group) {
+                        for (const auto& [p, idx] : ps) {
+                            auto& cv = m.cells.at(ch).connections.at(p);
+                            if (cv[static_cast<size_t>(idx)] != b) throw std::runtime_error("Async sink partition was not disjoint");
+                            cv[static_cast<size_t>(idx)] = out_bit;
+                            loads[out_bit].push_back(SinkItem{ch, p, idx});
+                            ++g_sinks;
+                        }
+                    }
+                    JsonValue cr = JsonValue::object();
+                    cr["source"] = "in_port_bit_" + std::to_string(b);
+                    cr["clone"] = cname;
+                    cr["sinks"] = g_sinks;
+                    cr["original_fanout"] = static_cast<int64_t>(orig_fo);
+                    copies.push_back(std::move(cr));
+                    --budget;
+                }
+            }
+        }
 
         // Stage 1: High-fanout partitioning
         int64_t crit_reserve = (base >= 512) ? std::min<int64_t>(std::max<int64_t>(48, static_cast<int64_t>(total_budget * 0.65)), 1300) : 0;
@@ -3176,6 +3495,68 @@ std::pair<RtlilDesign, JsonValue> replicate_native_luts(
                             comb_t.net_rem[q] = side_mx;
                         }
                     }
+                }
+            }
+
+            // Pass 2C: Top-critical-band low-fanout (2..4) interior cone untethering (strictly within existing budget)
+            if (budget > 0 && base >= 512 && max_span >= 5400.0) {
+                int64_t untether_rem = std::min<int64_t>(budget, 20);
+                double top_cone_cut = std::max(4900.0, max_span - 450.0);
+                auto topo2c = topo_module_luts(m.cells);
+                for (auto it = topo2c.rbegin(); it != topo2c.rend(); ++it) {
+                    if (untether_rem <= 0 || budget <= 0) break;
+                    const std::string& n = *it;
+                    if (!can_replicate_lut(n)) continue;
+                    SigBit q = m.cells.at(n).connections.at("F")[0];
+                    auto sinks = loads[q];
+                    if (sinks.size() < 2 || sinks.size() > 4) continue;
+                    std::unordered_map<std::string, std::vector<std::pair<std::string, int>>> by_child_c;
+                    for (const auto& sk : sinks) by_child_c[sk.child].emplace_back(sk.pin, sk.idx);
+                    if (by_child_c.size() < 2) continue;
+
+                    std::unordered_map<std::string, double> child_rem_c;
+                    double max_cr_c = 0.0;
+                    for (const auto& [ch, pins] : by_child_c) {
+                        double cr = 0.0;
+                        for (const auto& [p, _] : pins) cr = std::max(cr, sink_rem_of(ch, p));
+                        child_rem_c[ch] = cr;
+                        max_cr_c = std::max(max_cr_c, cr);
+                    }
+                    if (max_cr_c < 1100.0) continue;
+                    if (comb_t.net_arr[q] + wire_est(q) + max_cr_c < top_cone_cut) continue;
+
+                    std::vector<std::string> ch_ord_c;
+                    for (const auto& [ch, _] : by_child_c) ch_ord_c.push_back(ch);
+                    std::sort(ch_ord_c.begin(), ch_ord_c.end(), [&](const std::string& a, const std::string& b_ch) {
+                        if (child_rem_c[a] != child_rem_c[b_ch]) return child_rem_c[a] > child_rem_c[b_ch];
+                        return a < b_ch;
+                    });
+
+                    std::vector<Grp> groups_c;
+                    for (const auto& ch : ch_ord_c) {
+                        if (static_cast<int64_t>(groups_c.size()) < std::min<int64_t>(3, untether_rem + 1)) {
+                            Grp cg;
+                            cg.emplace_back(ch, by_child_c.at(ch));
+                            groups_c.push_back(std::move(cg));
+                        } else {
+                            groups_c.back().emplace_back(ch, by_child_c.at(ch));
+                        }
+                    }
+                    if (groups_c.size() < 2) continue;
+                    int64_t need_c = static_cast<int64_t>(groups_c.size() - 1);
+                    if (need_c > untether_rem || need_c > budget) continue;
+                    untether_rem -= need_c;
+                    auto created_c = emit_clone_groups(n, groups_c);
+                    for (const auto& cl : created_c) {
+                        double mx_r = 0.0;
+                        for (const auto& [ch, _] : cl.grp) mx_r = std::max(mx_r, child_rem_c[ch]);
+                        comb_t.net_rem[cl.out_bit] = mx_r;
+                        refresh_lut_in_rem(m.cells.at(cl.name), cl.out_bit);
+                    }
+                    double g0_mx = 0.0;
+                    for (const auto& [ch, _] : groups_c[0]) g0_mx = std::max(g0_mx, child_rem_c[ch]);
+                    comb_t.net_rem[q] = g0_mx;
+                    refresh_lut_in_rem(m.cells.at(n), q);
                 }
             }
 
@@ -4235,7 +4616,7 @@ JsonValue materialize_netlist_stage(
     if (optimize_resources && (do_logic_rep || do_reg_rep)) {
         int64_t post_rep_lut_perm = 0;
         for (const auto& [mn, mptr] : design.modules) {
-            if (starts_with(mn, "~") || is_module_blackbox(*mptr)) continue;
+            if (is_module_blackbox(*mptr)) continue;
             auto [p_cnt, _] = optimize_module_lut_pins(design.mod_mut(mn), true);
             post_rep_lut_perm += p_cnt;
         }
