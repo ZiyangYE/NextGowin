@@ -1080,7 +1080,7 @@ int run_gprj_project_flow(const std::string& gprj_arg, const std::vector<std::st
 
     const auto& rp = runtime_paths();
     log_msg(false, "========================================================================");
-    log_msg(false, "NextGowin v0.1.5.alpha Standalone Flow (x86-64 + SSE2/SSE3 Baseline)");
+    log_msg(false, "NextGowin v0.1.5 Standalone Flow (x86-64 + SSE2/SSE3 Baseline)");
     log_msg(false, "  Project   : " + gprj_real);
     log_msg(false, "  Output    : " + out_real);
     log_msg(false, "  Gowin SDK : " + (g_global_aliases.sdk_alias ? g_global_aliases.sdk_alias->real_path() : rp.gowin_sdk));
@@ -1479,7 +1479,7 @@ int run_gprj_project_flow(const std::string& gprj_arg, const std::vector<std::st
 
         JsonValue result = JsonValue::object();
         result["schema"] = "nextgowin-gprj-flow-v1";
-        result["tool_version"] = "0.1.5.alpha";
+        result["tool_version"] = "0.1.5";
         result["status"] = "running";
         result["execution"] = "native-cpp20-tier1-sse3";
         result["python_runtime_present"] = false;
@@ -2874,7 +2874,7 @@ extern "C" __declspec(dllexport) int ng_core_entry(int argc, wchar_t** argv) {
         for (size_t i = 0; i < args.size(); ++i) {
             const std::string& a = args[i];
             if (a == "--version" || a == "-v") {
-                std::fprintf(stdout, "NextGowin v0.1.5.alpha (x86-64 + SSE2/SSE3 Baseline)\n");
+                std::fprintf(stdout, "NextGowin v0.1.5 (x86-64 + SSE2/SSE3 Baseline)\n");
                 std::fflush(stdout);
                 return 0;
             }

@@ -230,7 +230,7 @@ def verify_zero_python_artifacts(pkg_dir: Path) -> None:
 
 
 ROOT_README_MD = """\
-# NextGowin v0.1.5.alpha — Standalone Synthesis & Custom Place-and-Route (Windows x64)
+# NextGowin v0.1.5 — Standalone Synthesis & Custom Place-and-Route (Windows x64)
 
 **NextGowin** is a self-contained, Python-free native C++20 logic synthesis and custom place-and-route (`ownpr`) toolchain for **Gowin GW5AST-138 (`GW5AST-138C` and `GW5AST-138B`)** FPGAs on Windows x64.
 
